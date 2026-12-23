@@ -43,10 +43,26 @@ CAP_BOUNDS = {"SPLIT_PRE_MINB": ("SPLIT_PRE_MINB",), "SPLIT_POST_MAXNREG": ("SPL
 MAXNREG_NVCC = (12, 4)
 
 
+@functools.lru_cache(maxsize=None)
+def _gpu_codes(path):
+    """The real architectures nvcc at path generates code for (nvcc --list-gpu-code), None if it does not say."""
+    try:
+        out = subprocess.run([path, "--list-gpu-code"], check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             universal_newlines=True, timeout=60).stdout.split()
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None
+    return frozenset(out) or None
+
+
 def nvcc():
-    """The nvcc to build with: $NVCC, nvcc on PATH, $CUDA_HOME/bin/nvcc, a pip nvidia.cuda_nvcc package's nvcc, then
-    /usr/local/cuda/bin/nvcc (the first that exists); FileNotFoundError if none does."""
-    cands = [os.environ.get("NVCC"), shutil.which("nvcc")]
+    """The nvcc to build with: $NVCC, else the first of nvcc on PATH, $CUDA_HOME/bin/nvcc, a pip nvidia.cuda_nvcc
+    package's nvcc, /usr/local/cuda/bin/nvcc and the versioned /usr/local/cuda-X.Y/bin/nvcc (newest first) that exists
+    and generates code for the target (arch(); an nvcc that does not list its targets counts as one that does), else
+    the first that exists; FileNotFoundError if none does. So a machine whose default nvcc predates its GPU (nvcc 12.0 on
+    PATH, an RTX 50 GPU) builds with a newer toolkit it has."""
+    if os.environ.get("NVCC") and Path(os.environ["NVCC"]).exists():
+        return os.environ["NVCC"]
+    cands = [shutil.which("nvcc")]
     if os.environ.get("CUDA_HOME"):
         cands.append(str(Path(os.environ["CUDA_HOME"]) / "bin" / "nvcc"))
     try:
@@ -55,9 +71,22 @@ def nvcc():
     except ImportError:
         pass
     cands.append("/usr/local/cuda/bin/nvcc")
-    for c in cands:
-        if c and Path(c).exists():
-            return c
+
+    def version(p):
+        v = p.name.split("-", 1)[-1].split(".")
+        return tuple(int(x) for x in v) if all(x.isdigit() for x in v) else ()
+    cands += [str(p / "bin" / "nvcc") for p in sorted(Path("/usr/local").glob("cuda-*.*"), key=version, reverse=True)]
+    found = [c for c in dict.fromkeys(cands) if c and Path(c).exists()]
+    if found:
+        try:
+            target = arch()
+        except RuntimeError:
+            target = None
+        for c in found:
+            codes = _gpu_codes(c)
+            if target is None or codes is None or target in codes:
+                return c
+        return found[0]
     raise FileNotFoundError(
         "no nvcc found: set NVCC to a CUDA 12.x nvcc (or CUDA_HOME, or put nvcc on PATH). The pip wheel "
         "nvidia-cuda-nvcc-cu12 has no nvcc (only ptxas); install a toolkit, e.g. conda's cuda-nvcc "
