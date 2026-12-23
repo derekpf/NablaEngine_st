@@ -213,15 +213,15 @@ class Terrain:
     material: np.ndarray = None
 
     @staticmethod
-    def from_model(m, d=None):
+    def from_model(m, d=None, geoms=None):
         """The static box and hfield geoms of MjModel m: those of the world body and of bodies welded to it (mjlab's
-        "terrain" body; poses from mj_kinematics on d, or a fresh MjData)."""
+        "terrain" body; poses from mj_kinematics on d, or a fresh MjData). geoms: only these geom ids (None: all)."""
         if d is None:
             d = mujoco.MjData(m)
             mujoco.mj_kinematics(m, d)
         boxes, head, ints, data = [], [], [], []
         adr = 0
-        for g in range(m.ngeom):
+        for g in range(m.ngeom) if geoms is None else sorted(int(g) for g in geoms):
             if m.body_weldid[m.geom_bodyid[g]] != 0:
                 continue
             t = int(m.geom_type[g])

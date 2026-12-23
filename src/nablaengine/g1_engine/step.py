@@ -2553,8 +2553,9 @@ __shared__ const float* dk_obj;
 // a box of the terrain (e < OBJ_E0) or the world's object slot e - OBJ_E0
 __device__ __forceinline__ const float* ter_box(int e) { return e >= OBJ_E0 ? dk_obj + 15 * (e - OBJ_E0) : g_ter.box + 15 * e; }
 
-// height and upward unit normal of the heightfield triangle below local (x, y) (cells split along MuJoCo's
-// (c, r+1)-(c+1, r) diagonal); false outside the grid
+// height and upward unit normal of the heightfield triangle below local (x, y) (cells split along their
+// (c, r)-(c+1, r+1) diagonal, as MuJoCo Warp's and MuJoCo's collisions and rays, and the engine's rays (raycore,
+// optix_rays)); false outside the grid
 __device__ __forceinline__ bool hfield_surface(const float* hs, const float* hd, int nrow, int ncol, float x, float y,
                                                float* h, float* n) {
   float dx = 2.f * hs[0] / float(ncol - 1), dy = 2.f * hs[1] / float(nrow - 1);
@@ -2565,12 +2566,12 @@ __device__ __forceinline__ bool hfield_surface(const float* hs, const float* hd,
   float h00 = hd[r0 * ncol + c0] * hs[2], h10 = hd[r0 * ncol + c0 + 1] * hs[2];
   float h01 = hd[(r0 + 1) * ncol + c0] * hs[2], h11 = hd[(r0 + 1) * ncol + c0 + 1] * hs[2];
   float t[3];
-  if (u + v <= 1.f) {
-    *h = h00 + u * (h10 - h00) + v * (h01 - h00);
-    t[0] = -dy * (h10 - h00); t[1] = -dx * (h01 - h00); t[2] = dx * dy;
-  } else {
-    *h = h11 + (1.f - u) * (h01 - h11) + (1.f - v) * (h10 - h11);
-    t[0] = dy * (h01 - h11); t[1] = dx * (h10 - h11); t[2] = dx * dy;
+  if (u >= v) {  // (c, r) (c+1, r) (c+1, r+1)
+    *h = h00 + u * (h10 - h00) + v * (h11 - h10);
+    t[0] = -dy * (h10 - h00); t[1] = -dx * (h11 - h10); t[2] = dx * dy;
+  } else {  // (c, r) (c+1, r+1) (c, r+1)
+    *h = h00 + u * (h11 - h01) + v * (h01 - h00);
+    t[0] = -dy * (h11 - h01); t[1] = -dx * (h01 - h00); t[2] = dx * dy;
   }
   float il = rsqrtf(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
   for (int k = 0; k < 3; k++) n[k] = t[k] * il;
@@ -2917,12 +2918,13 @@ __device__ __forceinline__ void hf_cell(const float* hs, const float* hd, int nc
   k[3][0] = x1; k[3][1] = y1; k[3][2] = RMUL(hd[(rr + 1) * ncol + cc], hs[2]);
 }
 
-// top vertices of the cell's triangle i, counterclockwise from above (MuJoCo Warp's strip triangles (cc-1, rr)
-// (cc-1, rr+1) (cc, rr) and (cc-1, rr+1) (cc, rr) (cc, rr+1)): 0: k0 k1 k2, 1: k2 k1 k3; false where the prism is below
-// zmin (MuJoCo's prism height test)
+// top vertices of the cell's triangle i, counterclockwise from above: the cell's halves along its k0-k3 diagonal (the
+// prisms of MuJoCo Warp's and MuJoCo's heightfield collision), 0: k0 k1 k3, 1: k0 k3 k2; false where the prism is
+// below zmin (MuJoCo's prism height test)
 __device__ __forceinline__ bool hf_tri(const float (*k)[3], int i, float zmin, float (*v)[3]) {
+  const int b = i ? 3 : 1, c = i ? 2 : 3;
 #pragma unroll
-  for (int q = 0; q < 3; q++) { v[0][q] = i ? k[2][q] : k[0][q]; v[1][q] = k[1][q]; v[2][q] = i ? k[3][q] : k[2][q]; }
+  for (int q = 0; q < 3; q++) { v[0][q] = k[0][q]; v[1][q] = k[b][q]; v[2][q] = k[c][q]; }
   return !(v[0][2] < zmin && v[1][2] < zmin && v[2][2] < zmin);
 }
 
@@ -2942,7 +2944,7 @@ __device__ float hf_surf_dist(const float* p, float reach, int rmin, int rmax, i
     for (int cc = c0; cc <= c1; cc++) {
       float k[4][3];
       hf_cell(hs, hd, ncol, dx, dy, rr, cc + 1, k);  // (the prisms' own vertices)
-      best = fminf(best, fminf(hf_pt_tri(p, k[0], k[1], k[2]), hf_pt_tri(p, k[2], k[1], k[3])));
+      best = fminf(best, fminf(hf_pt_tri(p, k[0], k[1], k[3]), hf_pt_tri(p, k[0], k[3], k[2])));
     }
   return best;
 }
@@ -3064,7 +3066,9 @@ __device__ __noinline__ int hfield_native(int j, int gt, const float* sz, const 
   *over = em.over;
   int nc = em.nc;
   // keep the candidates whose prism point is a closest point of the heightfield surface (the prisms' top triangles):
-  // a prism's own edge next to a neighbouring triangle (an edge inside a flat or concave part of the surface) gives a
+  // a face candidate's point (inside its triangle, along the face normal) is a local closest point by construction,
+  // and stays (a concave fold under the core has one per face, as MuJoCo Warp's prisms give); a prism's own edge or
+  // vertex point next to a neighbouring triangle (an edge inside a flat or concave part of the surface) gives a
   // farther point than that triangle and is dropped; convex ridges and peaks stay. A candidate inside the core
   // (0 < t < 1: a face-region end at a triangle boundary, an edge point) stays only where the core's distance to the
   // surface has a local minimum: the surface 0.5 mm along the core on either side is not closer (a ridge under the
@@ -3077,7 +3081,7 @@ __device__ __noinline__ int hfield_native(int j, int gt, const float* sz, const 
     if (ci.type != HF_DEEP) {
       float x[3], h = ci.dist + r;  // the core point and its distance to the candidate's prism
       for (int k = 0; k < 3; k++) x[k] = a[k] + ci.t * d[k];
-      keep = hf_surf_dist(x, h, rmin, rmax, cmin, cmax, dx, dy, hs, hd, ncol) >= h - 1e-6f;
+      if (ci.type != HF_FACE) keep = hf_surf_dist(x, h, rmin, rmax, cmin, cmax, dx, dy, hs, hd, ncol) >= h - 1e-6f;
       if (keep && ci.t > 0.f && ci.t < 1.f)  // inside the core: a local minimum of the distance along it
         for (int sg = -1; sg <= 1 && keep; sg += 2) {
           float tb = fminf(fmaxf(ci.t + float(sg) * 5e-4f / fmaxf(dl, 1e-6f), 0.f), 1.f), xb[3];
