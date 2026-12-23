@@ -869,12 +869,9 @@ def sbb_boxbox(m):
 def sbb_device(m):
     """nablaengine.ccd's box-box CCD in namespace sbb (its CSink struct is the forest's, step.py), its #defines
     (ccd.header) and the separating-axis prefilter boxes_separated (g1_engine.model_hooks.box_box_hook)."""
-    import re as _re
     from nablaengine import ccd
     from nablaengine.g1_engine import model_hooks as g1_hooks
-    dev, n = _re.subn(r"#define SINK_MAX 8\nstruct CSink \{.*?\};\n", "", ccd.DEVICE, count=1, flags=_re.S)
-    if n != 1:
-        raise RuntimeError("sbb_device: no CSink struct in nablaengine.ccd's text")
+    dev = ccd.namespaced_device()
     wrap = g1_hooks.box_box_hook()[1][len(ccd.DEVICE):]
     sep = wrap[:wrap.index("template <class S>\n__device__ void box_box(")]
     assert "__device__ bool boxes_separated(" in sep

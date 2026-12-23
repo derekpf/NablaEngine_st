@@ -1027,12 +1027,9 @@ def box_ccd_device(m):
     """The forward's text for box robot geoms against terrain boxes (the tree engine's, model_hooks.box_box_hook):
     nablaengine.ccd's native box-box CCD (ccd_box_box; its CSink struct is the forest's, step.py) with its #defines
     (ccd.header) and boxes_separated (the separating-axis prefilter)."""
-    import re as _re
     from nablaengine import ccd
     from nablaengine.g1_engine import model_hooks as g1_hooks
-    dev, n = _re.subn(r"#define SINK_MAX 8\nstruct CSink \{.*?\};\n", "", ccd.DEVICE, count=1, flags=_re.S)
-    if n != 1:
-        raise RuntimeError("forest terrain: no CSink struct in nablaengine.ccd's text")
+    dev = ccd.namespaced_device()
     wrap = g1_hooks.box_box_hook()[1][len(ccd.DEVICE):]
     sep = wrap[:wrap.index("template <class S>\n__device__ void box_box(")]
     assert "__device__ bool boxes_separated(" in sep

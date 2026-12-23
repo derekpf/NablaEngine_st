@@ -3,6 +3,7 @@ clipping), translated to CUDA for one thread per pair (mujoco_warp/_src/collisio
 Copyright 2025 The Newton Developers, Apache License 2.0; their order of operations, so that the contacts agree with
 MuJoCo Warp's up to float rounding). Used by the G1 engine for models with box-box pairs (g1_engine.model_hooks)."""
 import os
+import re
 
 
 def gjk_mj4():
@@ -41,6 +42,20 @@ def apply_gjk_mj4(src):
     for a, b in GJK_MJ4_HOOKS:
         src = src.replace(a, b)
     return src
+
+
+def namespaced_device():
+    """DEVICE for a copy in a namespace of its own (forest_engine.model_hooks.sbb_device, forest_engine.terrain
+    box_ccd_device): without its CSink struct (the caller's is used), and with sink_put outside the CSINK_DEFINED
+    guard, which is global, so that every namespaced copy has its own."""
+    dev, n = re.subn(r"#define SINK_MAX 8\nstruct CSink \{.*?\};\n", "", DEVICE, count=1, flags=re.S)
+    if n != 1:
+        raise RuntimeError("nablaengine.ccd: no CSink struct in DEVICE")
+    dev, n = re.subn(r"#ifndef CSINK_DEFINED\n#define CSINK_DEFINED\n(.*?)#endif\n", r"\1", dev, count=1, flags=re.S)
+    if n != 1:
+        raise RuntimeError("nablaengine.ccd: no CSINK_DEFINED block in DEVICE")
+    return dev
+
 
 def header(m):
     """#defines of the box-box CCD (the model's ccd_iterations and ccd_tolerance; MuJoCo Warp's EPA runs 16 iterations
