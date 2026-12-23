@@ -739,6 +739,28 @@ def _ten_J_dense(m, d):
     return J
 
 
+def _same_paths(m0, d0, m, d1, tol=1e-12):
+    """Whether every spatial tendon's sites, side sites and wrap geoms have the same world poses in both models."""
+    for w in range(m0.nwrap):
+        oid = int(m0.wrap_objid[w])
+        if oid < 0:
+            continue
+        if int(m0.wrap_type[w]) == int(mujoco.mjtWrap.mjWRAP_SITE):
+            pairs = [(d0.site_xpos[oid], d1.site_xpos[m.site(m0.site(oid).name).id])]
+        elif int(m0.wrap_type[w]) in (int(mujoco.mjtWrap.mjWRAP_SPHERE), int(mujoco.mjtWrap.mjWRAP_CYLINDER)):
+            g1 = m.geom(m0.geom(oid).name).id
+            pairs = [(d0.geom_xpos[oid], d1.geom_xpos[g1]), (d0.geom_xmat[oid], d1.geom_xmat[g1]),
+                     (m0.geom_size[oid], m.geom_size[g1])]
+            side = int(round(m0.wrap_prm[w]))
+            if side >= 0:
+                pairs.append((d0.site_xpos[side], d1.site_xpos[m.site(m0.site(side).name).id]))
+        else:
+            continue
+        if any(np.abs(a - b).max() > tol for a, b in pairs):
+            return False
+    return True
+
+
 def _check_tendons(m0, m, notes, nstate=16, seed=1):
     if m0.ntendon != m.ntendon:
         return
@@ -756,6 +778,7 @@ def _check_tendons(m0, m, notes, nstate=16, seed=1):
         pairs.append((mc, mujoco.MjData(mc)))
     (a0, d0), (a1, d1) = pairs
     lim = mujoco.mjtConstraint.mjCNSTR_LIMIT_TENDON
+    flipped = 0
     for _ in range(nstate):
         q = m0.qpos0.copy()
         for j in range(m0.njnt):
@@ -768,6 +791,9 @@ def _check_tendons(m0, m, notes, nstate=16, seed=1):
             dd.qvel[:] = v
         mujoco.mj_forward(a0, d0)
         mujoco.mj_forward(a1, d1)
+        if np.any(d0.ten_wrapnum != d1.ten_wrapnum) and _same_paths(m0, d0, m, d1):
+            flipped += 1  # MuJoCo's wrap decision flipped on rounding (wrap onset), the paths the same: not compared
+            continue
         assert np.allclose(d0.ten_length[fixed], d1.ten_length[fixed], rtol=1e-9, atol=1e-9), "tendon lengths differ"
         assert np.allclose(_ten_J_dense(a0, d0), _ten_J_dense(a1, d1), rtol=1e-9, atol=1e-10), "tendon Jacobians differ"
         e0, e1 = d0.efc_type == lim, d1.efc_type == lim
@@ -777,6 +803,9 @@ def _check_tendons(m0, m, notes, nstate=16, seed=1):
             J0, J1 = _efc_J_dense(a0, d0)[e0], _efc_J_dense(a1, d1)[e1]
             assert np.allclose(J0, J1, rtol=1e-9, atol=1e-12), "tendon limit rows: efc_J differs"
         assert np.allclose(d0.qfrc_passive, d1.qfrc_passive, rtol=1e-7, atol=1e-9), "tendon passive forces differ"
+    if flipped:
+        notes.append(f"tendon check: {flipped} of {nstate} states not compared, where MuJoCo's wrap decision differed "
+                     "between the models on rounding alone (wrap onset; the path objects' poses equal)")
     for t in fixed:
         a, b = float(m0.tendon_invweight0[t]), float(m.tendon_invweight0[t])
         if not np.isclose(a, b, rtol=1e-6, atol=0.0):
