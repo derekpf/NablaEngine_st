@@ -748,8 +748,28 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(DkTerrainRays, rays_impl,
 """
 
 _LOCK = threading.Lock()
-_STATE = {}
+_STATE = {}  # the current library's state: one of _LIBS' values (init and select switch it)
+_LIBS = {}  # every library loaded in this process: build identity (init's) -> its state
 STATS = dict(builds=0, build_seconds=0.0, loads=0)
+
+
+def _use(state):
+    global _STATE
+    _STATE = state
+
+
+def select(key):
+    """Make the loaded library of key (init's info["key"]) the current one, the one every other function (step,
+    forward, backward, set_terrain, diagnostics, ...) uses from then on; returns its info. A process may load
+    several libraries (init with another model or build option loads its own and makes it current): a caller that
+    uses more than one selects each before tracing its calls (the FFI calls are bound to their library when
+    traced)."""
+    with _LOCK:
+        for st in _LIBS.values():
+            if st["info"]["key"] == key:
+                _use(st)
+                return st["info"]
+    raise KeyError(f"nablaengine.jax_ffi: no library {key!r} loaded in this process")
 
 
 def _com_words():
@@ -1513,7 +1533,9 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
          foot_wrench=None, contact_frame=False, contact_grad=False, noslip_pairs=None, foot_normal=False,
          capacity_diag=False):
     """Load the library for the model (build it on first use), hand it the model constants and register the FFI
-    targets; idempotent (later calls return the loaded library; a different model raises). model_dir: a fixtures
+    targets, and make it the current library (select()); idempotent (a call with no arguments returns the current
+    library; one for a model and options already loaded makes that library current again; another model or build
+    option loads its own, which then is current: several libraries per process). model_dir: a fixtures
     directory (default $DK_FIXTURES, else fixtures/mjlab); model, foot_pairs: an MjModel instead (e.g. the same mjlab
     model when the fixtures are not installed) and its foot-floor pair indices. A model the engine does not support
     raises nablaengine.model.capability.UnsupportedModel (a ValueError and an AssertionError) before anything is
@@ -1611,23 +1633,14 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
         fwd_flags, adj_flags, split = plan["arch_flags"]["forward"], plan["arch_flags"]["adjoint"], plan["split"]
         fwd_defines = plan["forward_defines"]
         chash = hashlib.sha256(consts.tobytes()).hexdigest()
-        if _STATE:
-            if (_STATE["consts_hash"] != chash or _STATE["info"].get("terrain") != (terrain.key() if terrain else None)
-                    or _STATE["info"].get("params") != (params.key() if params else None)
-                    or _STATE["info"].get("motor_limits") != mkey or _STATE["info"].get("actuator") != akey
-                    or _STATE["info"]["con_words"] != con_words(m, contact_forces)
-                    or _STATE["info"].get("contact_forces") != contact_info(m, cspec)
-                    or bool(_STATE["info"].get("contact_surrogate")) != bool(contact_surrogate)
-                    or bool(_STATE["info"].get("contact_grad")) != bool(contact_grad)
-                    or bool(_STATE["info"].get("capacity_diag")) != bool(capacity_diag)
-                    or _STATE["info"].get("noslip_pairs") != (list(nsp) if nsp is not None else None)
-                    or (_STATE["info"]["maxcon"], _STATE["info"]["nefc"]) != (mc, nefc)
-                    or _STATE["info"].get("clamp_implicit") != (list(g1_step.clamp_implicit())
-                                                                 if hasattr(g1_step, "clamp_implicit") else None)
-                    or _STATE["info"].get("tree_chol") != (_tree_chol_info(E, m))):
-                raise RuntimeError("nablaengine.jax_ffi: already initialised with another model, terrain build, "
-                                   "capacity, actuator model, contact_forces, DK_CLAMP_IMPLICIT or DK_(FOREST_)TREE_CHOL (one "
-                                   "per process)")
+        # the build's identity: the model constants and every option that makes another library
+        ident = json.dumps([chash, terrain.key() if terrain else None, params.key() if params else None, mkey, akey,
+                            con_words(m, contact_forces), contact_info(m, cspec), bool(contact_surrogate),
+                            bool(contact_grad), bool(capacity_diag), list(nsp) if nsp is not None else None,
+                            [mc, nefc], list(g1_step.clamp_implicit()) if hasattr(g1_step, "clamp_implicit") else None,
+                            _tree_chol_info(E, m)], sort_keys=True, default=str)
+        if ident in _LIBS:
+            _use(_LIBS[ident])
             return _STATE["info"]
         path, built, key = _build(units, defines, arch, jax.ffi.include_dir(), consts, unit_arch or None)
         lib = ctypes.cdll.LoadLibrary(str(path))
@@ -1708,15 +1721,17 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
         if unit_arch or arch in cuda.N7_VIRTUAL:
             info["front_end"] = {k: cuda.nvvm_version(cuda.virtual_arch(u, arch) or "compute_" + arch[3:])
                                  for k, u in (("forward", "forward"), ("adjoint", None))}
-        _STATE.update(lib=lib, targets=targets, info=info, consts_hash=chash, consts=consts, m=m, bam=bam,
-                      params=params)
-        import atexit
-        atexit.register(_exit_report)
+        if not _LIBS:
+            import atexit
+            atexit.register(_exit_report)
+        _LIBS[ident] = dict(lib=lib, targets=targets, info=info, consts_hash=chash, consts=consts, m=m, bam=bam,
+                            params=params)
+        _use(_LIBS[ident])
         return info
 
 
 
-_TERRAIN = {}
+_TERRAIN = {}  # (library key, device id) -> the uploaded terrain's arrays, kept alive while the library may read them
 
 
 def set_terrain(terrain, devices=None, cell=1.0):
@@ -1750,7 +1765,7 @@ def set_terrain(terrain, devices=None, cell=1.0):
             rc = f(int(d.local_hardware_id), ctypes.cast(ptrs, ctypes.c_void_p))
             if rc:
                 raise RuntimeError(f"nablaengine.jax_ffi: the terrain upload failed ({rc})")
-        _TERRAIN[d.id] = arrs
+        _TERRAIN[(_STATE["info"]["key"], d.id)] = arrs
 
 
 def _terrain_material_check(packed, info=None):

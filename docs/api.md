@@ -27,7 +27,9 @@ info = jax_ffi.init(model_dir=None, model=None, foot_pairs=None, terrain=None, c
 ```
 
 Loads (or builds) the library for a model and registers the FFI targets. Idempotent, and called implicitly by every
-traced call. One library per process.
+traced call. A process can load several libraries (other models or build options): `init` makes the library it loads
+the current one, which every other function uses, and `select(info["key"])` switches back to one already loaded. The
+FFI calls are bound to their library when they are traced, so select a library before tracing its calls.
 
 - `model` / `foot_pairs`: an `MjModel` and the indices of the contact pairs that take the per-world `friction` input.
   Without `model`, the bundled fixtures (`model_dir`, default `$DK_FIXTURES`, else `fixtures/mjlab` of the checkout,
