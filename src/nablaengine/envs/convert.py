@@ -419,6 +419,8 @@ def to_engine(xml, assets=None, keep=(), drop_types=(), cone="source", invweight
         if b.mocap:
             b.mocap = False
     if mocap:
+        for k in spec.keys:  # the keyframes' mocap poses: the model has no mocap bodies left to take them
+            k.mpos, k.mquat = [], []
         notes.append(f"mocap bodies frozen at their model pose (static, fused into their parents): {mocap} (the "
                      "source's dynamics while mocap_pos / mocap_quat stay at the body pose; the engine has no mocap "
                      "input)")
@@ -432,6 +434,7 @@ def to_engine(xml, assets=None, keep=(), drop_types=(), cone="source", invweight
             spec.body(m0.body(b).name).gravcomp = gce
     sens = _retarget_sensors(spec, m0, set(static), notes) if static else None
     if static:
+        _untarget_static(spec, set(static), notes)
         spec.compiler.fusestatic = True
         notes.append(f"static bodies fused into their parents: {static} (their geoms and sites stay, on the parent)")
     m = spec.compile()
@@ -558,6 +561,19 @@ def _retarget_sensors(spec, m0, static, notes):
         notes.append(f"sensors on jointless bodies dropped (subtree, distance or force / torque sensors: the bodies "
                      f"fuse): {dropped}")
     return kept, moved
+
+
+def _untarget_static(spec, static, notes):
+    """Fixes the lights and cameras that aim at a static body (targetbody / targetbodycom modes): MuJoCo does not fuse
+    a body they target, and their aim is visual only."""
+    aimed = (int(mujoco.mjtCamLight.mjCAMLIGHT_TARGETBODY), int(mujoco.mjtCamLight.mjCAMLIGHT_TARGETBODYCOM))
+    fixed = []
+    for el in list(spec.lights) + list(spec.cameras):
+        if int(el.mode) in aimed and el.targetbody in static:
+            el.mode, el.targetbody = mujoco.mjtCamLight.mjCAMLIGHT_FIXED, ""
+            fixed.append(el.name or "(unnamed)")
+    if fixed:
+        notes.append(f"lights / cameras aimed at static bodies now fixed, so the bodies fuse (visual only): {fixed}")
 
 
 def _check_sensors(m0, m, kept, moved, nstate=8, seed=3):

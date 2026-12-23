@@ -569,8 +569,9 @@ def check_forest(m, foot_pairs=None, com_body=None):
     add("H24a", m.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON, "Newton solver",
         mujoco.mjtSolver(int(m.opt.solver)).name)
     nsbad = load("nablaengine.forest_engine", FOREST, "noslip").problems(m)
-    add("T9", not nsbad and m.opt.disableactuator == 0, "no disabled actuator groups; noslip (opt.noslip_iterations "
-        "> 0) only where forest_engine.noslip takes it (pyramidal cone, no equality constraints or tendons, at most 31 "
+    add("T9", not nsbad and m.opt.disableactuator == 0 and not m.opt.disableflags & int(D.mjDSBL_ACTUATION),
+        "no disabled actuation (mjDSBL_ACTUATION) or actuator groups; noslip "
+        "(opt.noslip_iterations > 0) only where forest_engine.noslip takes it (pyramidal cone, no equality constraints or tendons, at most 31 "
         "bodies and 64 dofs, islands on)", dict(noslip_iterations=int(m.opt.noslip_iterations),
                                                disableactuator=int(m.opt.disableactuator), noslip=nsbad[:4]))
     tendon = load("nablaengine.forest_engine", FOREST, "tendon")
