@@ -861,9 +861,13 @@ def sbb_boxbox(m):
     replay of all of it over D1 along 12 pose directions per contact (cyc_adj): that replay took a world with a
     Booster T1 foot-foot contact 10x the adjoint time of the others (V100: 38.3 against 3.8 ms for 4096 such worlds),
     and the slowest worlds set the kernel's time. Multi-tree models (objects) keep cyc_adj (exact tangents also for the EPA
-    features ccd_box_box_vjp takes as points of their boxes)."""
+    features ccd_box_box_vjp takes as points of their boxes), as do box-box pairs with a margin (ccd_box_box has none)."""
+    import mujoco
     from nablaengine import engines
-    return engines.is_g1_class(m)
+    from nablaengine.forest_engine import margin
+    box = (int(mujoco.mjtGeom.mjGEOM_BOX),) * 2
+    margins = any(float(m.pair_margin[p]) != 0 and margin.pair_types(m, p) == box for p in range(m.npair))
+    return engines.is_g1_class(m) and not margins
 
 
 def sbb_device(m):

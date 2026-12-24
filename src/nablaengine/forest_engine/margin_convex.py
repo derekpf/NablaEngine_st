@@ -36,10 +36,6 @@ def problems(m):
     out = []
     if os.environ.get("DK_CCD_FLOAT", "0") not in ("", "0"):
         out.append(("*", "DK_CCD_FLOAT (the float forward experiment) has no margins"))
-    G = mujoco.mjtGeom
-    from nablaengine.forest_engine import model_hooks
-    bb = (int(G.mjGEOM_BOX), int(G.mjGEOM_BOX))
-    sbb = None
     seen = {}
     for p in range(m.npair):
         mg = float(m.pair_margin[p])
@@ -48,11 +44,6 @@ def problems(m):
         if key in seen and seen[key] != np.float32(mg) and _margin.pair_types(m, p) in _margin.CONVEX:
             out.append((name, "two pairs of the same geoms with different margins"))
         seen[key] = np.float32(mg)
-        if mg != 0 and _margin.pair_types(m, p) == bb and not (m.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_NATIVECCD):
-            if sbb is None:
-                sbb = model_hooks.sbb_boxbox(m)
-            if sbb:
-                out.append((name, "box-box margin on a G1-class model (nablaengine.ccd's box-box path: no margin)"))
     return out
 
 

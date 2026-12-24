@@ -160,6 +160,32 @@ They compose with per-world parameters (`init(params=..., contact_surrogate=True
 (elliptic raises `ValueError`), forest engine only; joint-limit, equality and tendon rows stay exact. A second `init`
 with another `contact_surrogate` value raises `RuntimeError`.
 
+## Softened adjoint (forest engine, JAX; experimental)
+
+```python
+from nablaengine import jax_ffi, soft_adjoint
+
+jax_ffi.init(model=m, foot_pairs=[])
+adj = soft_adjoint.SoftAdjoint(m, precontact_width=1.0, max_geom_pairs=12, max_contact_points=30)
+q1, v1, warm1, info, tape = jax_ffi.forward(q, v, warm, ctrl, friction, com, substeps=n, tape=True)
+g = adj.backward(tape, friction, com, g_q1, g_v1, substeps=n, stickslip=0.05, liftoff=0.05, limit=0.05,
+                 frictionloss=0.05, precontact_solimp=(0.0, 0.02, 1.0, 1.0, 10.0), contact_stop_grad=True)
+```
+
+The gradient of the unchanged step with softened constraint rows, linearized at the step's own (hard) solution; there is
+no second solve. `backward` returns what `jax_ffi.backward` returns.
+
+| option | default | meaning |
+|---|---|---|
+| `stickslip`, `liftoff`, `limit`, `frictionloss` | 0.0 | MJX's constraint cost smoothing (`opt.*_softness`): the band over which stick/slip, contact liftoff, joint limits and dof friction loss switch; 0 is the hard row |
+| `precontact_solimp` | None | impedance of the rows of contacts still separated by less than its width, which is the build's `precontact_width` |
+| `contact_stop_grad` | False | hold contact points and frames constant (the distance keeps its gradient) |
+
+`max_geom_pairs` and `max_contact_points` cull the contacts that take precontact rows as MJX does; these contacts' points
+and frames are always constant. Limits: pyramidal cones; up to 64 dofs and bodies; not with foot pairs, actuator models,
+noslip, or tendon limits and friction loss; no precontact rows on a terrain build. Check:
+`scripts/forest/soft_adjoint_check.py`.
+
 ## Kinematics outputs
 
 ```python

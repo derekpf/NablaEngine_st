@@ -569,18 +569,11 @@ __device__ __forceinline__ void dst_axes(const S& s, int rb, int jt, float (&zl)
 }
 """
 
-QUERY_KERNELS = r"""
-// ================================ query kernels (nablaengine.forest_engine.dist_device) ===============================
-#define DST_WPB 4  // worlds (warps) per block
-struct DstS {
-  float q[NQ], zv[NV];
-  float Q[NB][4], X[NB][3], W[NB][3], V[NB][3], AL[NB][3], A[NB][3];
-  float fixq[NFIX > 0 ? NFIX : 1][4], fixx[NFIX > 0 ? NFIX : 1][3];
-  float sp[DST_NS > 0 ? DST_NS : 1][12];  // the VJP's per slot: p1, p2, F1, F2
-  int sb[DST_NS > 0 ? DST_NS : 1][2];
-};
-__device__ void dst_fk(DstS& s, const float* qpos, const float* com, int w, int lane) {
-  for (int i = lane; i < NQ; i += 32) s.q[i] = qpos[(size_t)w * NQ + i];
+FK = r"""// the bodies' poses (s.Q, s.X) of world w: qpos (nq,) its configuration, com the worlds' com rows; s has DstS's
+// first members
+template <class S>
+__device__ void dst_fk(S& s, const float* qpos, const float* com, int w, int lane) {
+  for (int i = lane; i < NQ; i += 32) s.q[i] = qpos[i];
   for (int i = lane; i < NV; i += 32) s.zv[i] = 0.f;
   load_fixtures(s, com, w, lane);
   if (lane == 0) {
@@ -601,7 +594,19 @@ __device__ void dst_fk(DstS& s, const float* qpos, const float* com, int w, int 
     __syncwarp();
   }
 }
-// slot k's smallest distance over its geom pairs (the first minimum): d, p1, p2, n, the bodies of the pair (and
+"""
+
+QUERY_KERNELS = r"""
+// ================================ query kernels (nablaengine.forest_engine.dist_device) ===============================
+#define DST_WPB 4  // worlds (warps) per block
+struct DstS {
+  float q[NQ], zv[NV];
+  float Q[NB][4], X[NB][3], W[NB][3], V[NB][3], AL[NB][3], A[NB][3];
+  float fixq[NFIX > 0 ? NFIX : 1][4], fixx[NFIX > 0 ? NFIX : 1][3];
+  float sp[DST_NS > 0 ? DST_NS : 1][12];  // the VJP's per slot: p1, p2, F1, F2
+  int sb[DST_NS > 0 ? DST_NS : 1][2];
+};
+@FK@// slot k's smallest distance over its geom pairs (the first minimum): d, p1, p2, n, the bodies of the pair (and
 // with gp, its query geoms)
 __device__ float dst_slot(const DstS& s, int k, float* p1, float* p2, float* n, int* b1, int* b2, int* gp = nullptr) {
   float d = 3.4e38f;
@@ -628,7 +633,7 @@ __global__ void __launch_bounds__(32 * DST_WPB) k_dst_query(int nw, const float*
   const int lane = threadIdx.x & 31, wl = threadIdx.x >> 5, w = blockIdx.x * DST_WPB + wl;
   if (w >= nw) return;
   DstS& s = sh[wl];
-  dst_fk(s, qpos, com, w, lane);
+  dst_fk(s, qpos + (size_t)w * NQ, com, w, lane);
   for (int k = lane; k < DST_NS; k += 32) {
     float p1[3], p2[3], n[3];
     int b1 = 0, b2 = 0, gp[2] = {0, 0};
@@ -657,7 +662,7 @@ __global__ void __launch_bounds__(32 * DST_WPB) k_dst_query_vjp(int nw, const fl
   const int lane = threadIdx.x & 31, wl = threadIdx.x >> 5, w = blockIdx.x * DST_WPB + wl;
   if (w >= nw) return;
   DstS& s = sh[wl];
-  dst_fk(s, qpos, com, w, lane);
+  dst_fk(s, qpos + (size_t)w * NQ, com, w, lane);
   for (int k = lane; k < DST_NS; k += 32) {
     float p1[3], p2[3], n[3];
     int b1 = 0, b2 = 0;
@@ -695,7 +700,7 @@ __global__ void __launch_bounds__(32 * DST_WPB) k_dst_query_vjp(int nw, const fl
     }
   }
 }
-"""
+""".replace("@FK@", FK)
 
 
 TER_DEVICE = r"""

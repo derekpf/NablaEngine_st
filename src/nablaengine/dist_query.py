@@ -336,8 +336,8 @@ def _info(b, max_distance, einfo, terrain):
 
 
 def jax_terrain_hooks(lib, prefixes, who="nablaengine.dist_query"):
-    """Register the units' terrain upload (<prefix>_set_terrain) with jax_ffi.set_terrain and apply a terrain already
-    uploaded."""
+    """Register the units' terrain upload (<prefix>_set_terrain) with the current library's jax_ffi.set_terrain and apply
+    the terrain it has uploaded, if any."""
     import jax
     from nablaengine import jax_ffi
     fns = []
@@ -346,11 +346,13 @@ def jax_terrain_hooks(lib, prefixes, who="nablaengine.dist_query"):
         f.argtypes = [ctypes.c_int, ctypes.c_void_p]
         fns.append(f)
     jax_ffi._STATE.setdefault("terrain_hooks", []).extend(fns)
-    devs = {d.id: d for d in jax.devices()}
-    for did, arrs in jax_ffi._TERRAIN.items():
-        ptrs = (ctypes.c_void_p * 8)(*[x.unsafe_buffer_pointer() for x in arrs])
+    for d in jax.local_devices():
+        arrs = jax_ffi._TERRAIN.get((jax_ffi._STATE["info"]["key"], d.id))
+        if arrs is None:
+            continue
+        ptrs = (ctypes.c_void_p * len(arrs))(*[x.unsafe_buffer_pointer() for x in arrs])
         for f in fns:
-            rc = f(int(devs[did].local_hardware_id), ctypes.cast(ptrs, ctypes.c_void_p))
+            rc = f(int(d.local_hardware_id), ctypes.cast(ptrs, ctypes.c_void_p))
             if rc:
                 raise RuntimeError(f"{who}: the terrain upload failed ({rc})")
 

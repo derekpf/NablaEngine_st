@@ -143,13 +143,17 @@ geoms with different margins.
 
 ### Convex-pair margins (experimental)
 
-Margins on sphere-box, capsule-box, box-box, plane-mesh and the other convex pairs. A box-box margin on a G1-class model
-is refused.
+Margins on sphere-box, capsule-box, box-box, plane-mesh and the other convex pairs.
 
 ### Contact-gradient surrogates (experimental)
 
 Backward-only relaxations for contact-rich scenes: `init(contact_surrogate=True)`, then `cone_mu` and `impulse_clip` on
 `make_step` / `step` / `backward`. The defaults give the exact adjoint. Pyramidal cone only. See [api.md](api.md).
+
+### Softened adjoint (experimental)
+
+MJX's constraint cost smoothing and precontact rows in the gradient only: `nablaengine.soft_adjoint`, a library next to
+`jax_ffi`'s. See [api.md](api.md).
 
 ## Large models (experimental)
 

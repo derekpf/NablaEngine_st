@@ -1531,9 +1531,13 @@ def _build(units, defines, arch, include, consts, unit_arch=None, prefix="libdk_
     return out, True, key
 
 
-def _load(path):
+_LOADED = set()
+
+
+def load_library(path):
     """The library at path; a copy of it (with globals of its own: constants, terrain) if this process loaded path."""
-    if all(st["info"]["path"] != str(path) for st in _LIBS.values()):
+    if str(path) not in _LOADED:
+        _LOADED.add(str(path))
         return ctypes.cdll.LoadLibrary(str(path))
     with tempfile.TemporaryDirectory(prefix="nablaengine_") as d:  # (a loaded library outlives its file)
         return ctypes.cdll.LoadLibrary(shutil.copy(path, d))
@@ -1659,7 +1663,7 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
         path, built, key = _build(units, defines, arch, jax.ffi.include_dir(), consts, unit_arch or None)
         if instance is not None:
             key = hashlib.sha256(f"{key}/{instance}".encode()).hexdigest()[:20]
-        lib = _load(path)
+        lib = load_library(path)
         STATS["loads"] += 1
         lib.dk_set_constants.argtypes = [ctypes.c_void_p, ctypes.c_longlong]
         c = np.ascontiguousarray(consts, np.float32)

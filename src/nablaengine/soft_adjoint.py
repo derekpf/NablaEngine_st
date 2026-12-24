@@ -1,0 +1,230 @@
+"""The forest engine's step gradient with constraint cost smoothing and precontact rows (JAX).
+
+The forward keeps the engine's hard constraint forces; only the gradient changes. It differentiates softened constraint
+rows at the forward's own hard solution (no second solve), so that it sees contacts, stick and slip, joint limits and
+friction loss a little before and after they switch:
+
+- constraint cost smoothing blends each switch over a band around it (MJX's opt.stickslip_softness, liftoff_softness,
+  limit_softness and frictionloss_softness; 0: hard);
+- precontact rows act on contacts still separated by less than the precontact solimp's width (opt.precontact_solimp);
+- contact_stop_grad holds the contact points and frames constant (opt.contact_stop_grad).
+
+    jax_ffi.init(model=model, foot_pairs=[])
+    adj = SoftAdjoint(model, precontact_width=1.0, max_geom_pairs=12, max_contact_points=30)
+    qpos1, qvel1, warm1, info, tape = jax_ffi.forward(...)         # the unchanged step
+    g = adj.backward(tape, friction, com, g_qpos, g_qvel, substeps=1, stickslip=0.02, liftoff=0.02,
+                     limit=0.02, frictionloss=0.02, precontact_solimp=(0.0, 0.02, 1.0, 1.0, 10.0), contact_stop_grad=True)
+
+backward returns what jax_ffi.backward returns. The rows' definitions are in forest_engine.soft_adjoint, the separated
+contacts' in forest_engine.precontact. The adjoint is a library of its own next to jax_ffi's, which stays as it is.
+"""
+import ctypes
+import re
+
+import numpy as np
+
+VARIANT = (1, 3)  # the adjoint's (clamp_kv, normal), jax_ffi's defaults
+PREFIX = "libdk_soft"
+PRE_UNIT = "precontact.cu"
+
+PRECONTACT = r"""
+#include <cuda_runtime.h>
+namespace {
+@ENGINE@
+}  // namespace
+extern "C" int pre_upload(const float* p, cudaStream_t st) {
+@LOAD_CONSTS@
+  return (int)cudaGetLastError();
+}
+extern "C" int pre_launch(cudaStream_t st, int nw, int nsub, const float* tape, const float* com, float width,
+                          float* table) {
+  k_precontact<<<nw * nsub, 32, 0, st>>>(nw, nsub, tape, com, width, table);
+  return (int)cudaGetLastError();
+}
+"""
+
+FFI = r"""
+#include <cuda_runtime.h>
+#include <climits>
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+#include "xla/ffi/api/ffi.h"
+namespace ffi = xla::ffi;
+@DEFINES@
+extern "C" int @ADJ@_upload(const float*, cudaStream_t);
+extern "C" int @ADJ@_adjoint(cudaStream_t, int, int, const float*, const float*, const float*, const float*, const float*,
+                             float*, float*, float*, int*, const float*, float, const float*, int, const float*);
+#if PRE_WORDS
+extern "C" int pre_upload(const float*, cudaStream_t);
+extern "C" int pre_launch(cudaStream_t, int, int, const float*, const float*, float, float*);
+#endif
+
+static std::vector<float> g_consts[2];  // the adjoint unit's packed constants, the precontact unit's
+static std::mutex g_mu;
+static bool g_ready[64];
+extern "C" void soft_set_constants(int unit, const float* p, long long n) { g_consts[unit].assign(p, p + n); }
+
+static ffi::Error bad(const std::string& m) { return ffi::Error::InvalidArgument("nablaengine.soft_adjoint: " + m); }
+static ffi::Error cuda_error(int e, const char* what) {
+  if (e == cudaSuccess) return ffi::Error::Success();
+  return ffi::Error::Internal(std::string("nablaengine.soft_adjoint: ") + what + ": "
+                              + (e > 0 ? cudaGetErrorString((cudaError_t)e) : "launch configuration"));
+}
+static ffi::Error ensure_ready(cudaStream_t st) {
+  int dev = -1;
+  cudaGetDevice(&dev);
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (dev < 0 || dev >= 64) return bad("device ordinal out of range");
+  if (g_ready[dev]) return ffi::Error::Success();
+  int rc = @ADJ@_upload(g_consts[0].data(), st);
+#if PRE_WORDS
+  if (!rc) rc = pre_upload(g_consts[1].data(), st);
+#endif
+  if (!rc) rc = (int)cudaStreamSynchronize(st);
+  if (rc) return cuda_error(rc, "constant upload");
+  g_ready[dev] = true;
+  return ffi::Error::Success();
+}
+template <class B> static bool dims_are(const B& b, std::initializer_list<int64_t> want) {
+  auto d = b.dimensions();
+  if (d.size() != want.size()) return false;
+  size_t i = 0;
+  for (int64_t n : want)
+    if (d[i++] != n) return false;
+  return true;
+}
+typedef ffi::Buffer<ffi::F32> BufF;
+typedef ffi::Result<ffi::Buffer<ffi::F32>> RetF;
+static ffi::Error backward_impl(cudaStream_t st, ffi::ScratchAllocator scratch, BufF tape, BufF fric, BufF com, BufF gq1,
+                                BufF gv1, int32_t substeps, ffi::Span<const float> soft, int32_t stop_grad, RetF gq,
+                                RetF gv, RetF gu, ffi::Result<ffi::Buffer<ffi::S32>> info) {
+  if (tape.dimensions().size() != 2) return bad("tape must be (B, substeps * rec_words) float32");
+  const int64_t B = tape.dimensions()[0];
+  if (substeps < 1 || !dims_are(tape, {B, (int64_t)substeps * REC_WORDS}) || !dims_are(fric, {B})
+      || !dims_are(com, {B, COM_W}) || !dims_are(gq1, {B, NQ}) || !dims_are(gv1, {B, NV}) || !dims_are(*gq, {B, NQ})
+      || !dims_are(*gv, {B, NV}) || !dims_are(*gu, {B, GRAD_W}) || !dims_are(*info, {B}) || soft.size() != 9)
+    return bad("shapes: tape (B, substeps * rec_words), friction (B,), com (B, com_words), cotangents (B, nq), (B, nv)");
+  if (B * substeps > INT_MAX) return bad("B too large");
+  if (B == 0) return ffi::Error::Success();
+  ffi::Error r = ensure_ready(st);
+  if (r.failure()) return r;
+  float* table = nullptr;
+#if PRE_WORDS
+  std::optional<void*> a = scratch.Allocate((size_t)B * substeps * PRE_WORDS * sizeof(float), 16);
+  if (!a) return ffi::Error::Internal("nablaengine.soft_adjoint: no scratch memory for the precontact contacts");
+  table = static_cast<float*>(*a);
+  if (int rc = pre_launch(st, (int)B, substeps, tape.typed_data(), com.typed_data(), soft[6], table))
+    return cuda_error(rc, "k_precontact launch");
+#endif
+  return cuda_error(@ADJ@_adjoint(st, (int)B, substeps, tape.typed_data(), fric.typed_data(), com.typed_data(),
+                                  gq1.typed_data(), gv1.typed_data(), gq->typed_data(), gv->typed_data(),
+                                  gu->typed_data(), info->typed_data(), nullptr, 0.f, soft.begin(), stop_grad, table),
+                    "k_adjoint launch");
+}
+#define F32ARG .Arg<BufF>()
+#define F32RET .Ret<BufF>()
+XLA_FFI_DEFINE_HANDLER_SYMBOL(DkSoftBwd, backward_impl,
+                              ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>().Ctx<ffi::ScratchAllocator>()
+                                  F32ARG F32ARG F32ARG F32ARG F32ARG .Attr<int32_t>("substeps")
+                                  .Attr<ffi::Span<const float>>("soft").Attr<int32_t>("stop_grad")
+                                  F32RET F32RET F32RET .Ret<ffi::Buffer<ffi::S32>>());
+"""
+
+
+def library_sources(m, *, params=None, terrain=None, max_contacts=None, max_rows=None, precontact_width=0.0,
+                    max_geom_pairs=None, max_contact_points=None, arch=None):
+    """({unit: source}, [the packed constants of the adjoint and the precontact unit], {unit: -D options}): jax_ffi's
+    VARIANT adjoint unit with forest_engine.soft_adjoint's rows, forest_engine.precontact's unit (with a
+    precontact_width) and the FFI unit."""
+    from nablaengine import cuda, dist_query, engines, jax_ffi
+    from nablaengine.forest_engine import precontact, soft_adjoint
+    soft_adjoint.check(m)
+    kw = dict(max_contacts=max_contacts, max_rows=max_rows, params=params)
+    base, consts, defines = jax_ffi.library_sources(m, [], forward_unit=True, target=arch, terrain=terrain, **kw)
+    tag = jax_ffi._tag(VARIANT)
+    adj, ffi, words = f"{tag}.cu", base["dk_ffi.cu"], 0
+    units, consts, defines = {}, [consts], {adj: defines[adj]}
+    if precontact_width > 0:
+        precontact.check(m, terrain)
+        wide = precontact.widened(m, precontact_width)
+        engines.prefer_forest(wide)
+        e = dist_query.engine_text(wide, [], None, who="nablaengine.soft_adjoint", **kw)
+        cull = (max_geom_pairs, max_contact_points)
+        table = precontact.capacity(m, *cull)[1]
+        words = soft_adjoint.table_words(table)
+        units[PRE_UNIT] = (PRECONTACT.replace("@LOAD_CONSTS@", e["load"])
+                           .replace("@ENGINE@", e["engine"] + precontact.kernel(wide, *cull)))
+        consts.append(e["consts"])
+        defines[PRE_UNIT] = cuda.forest_hold_defines(arch, units[PRE_UNIT], [])
+        units[adj] = soft_adjoint.apply(base[adj], table)
+    else:
+        units[adj] = soft_adjoint.apply(base[adj], 0)
+    shape = lambda pattern: re.search(pattern, ffi).group(1)
+    defs = [(n, shape(rf"#define {n} (\d+)")) for n in ("NQ", "NV", "NU", "REC_WORDS")]
+    defs += [("COM_W", shape(r"dims_are\(com, \{B, (\d+)\}\)")), ("GRAD_W", shape(r"dims_are\(\*gu, \{B, (\w+)\}\)")),
+             ("PRE_WORDS", words)]
+    units["dk_ffi.cu"] = (FFI.replace("@DEFINES@", "\n".join(f"#define {k} {v}" for k, v in defs))
+                          .replace("@ADJ@", tag))
+    defines["dk_ffi.cu"] = []
+    return units, consts, defines
+
+
+class SoftAdjoint:
+    """The softened adjoint of the current jax_ffi library's steps (module docstring), built on first use and cached on
+    disk as jax_ffi's libraries.
+
+    model, params, terrain, max_contacts, max_rows: those of the current library's jax_ffi.init (the forest engine,
+    without foot pairs and actuator models); its terrain (jax_ffi.set_terrain) is this adjoint's too. precontact_width:
+    the precontact solimp's width in metres, 0 for no precontact rows. max_geom_pairs, max_contact_points: MJX's culling
+    of the contacts that take precontact rows (forest_engine.precontact; None: none)."""
+
+    def __init__(self, model, *, params=None, terrain=None, max_contacts=None, max_rows=None, precontact_width=0.0,
+                 max_geom_pairs=None, max_contact_points=None):
+        import jax
+        from nablaengine import cuda, dist_query, jax_ffi
+        info = jax_ffi.init()
+        if info["engine"] != "forest" or info["foot_pairs"] or info["actuator"]:
+            raise ValueError("soft_adjoint: the forest engine's builds without foot pairs and actuator models only")
+        units, consts, defines = library_sources(
+            model, params=params, terrain=terrain, max_contacts=max_contacts, max_rows=max_rows,
+            precontact_width=precontact_width, max_geom_pairs=max_geom_pairs, max_contact_points=max_contact_points,
+            arch=info["arch"])
+        flags = cuda.arch_flags(None, info["arch"])
+        unit_arch = {n: flags for n in units} if flags != [f"-arch={info['arch']}"] else None
+        path, _, key = jax_ffi._build(units, defines, info["arch"], jax.ffi.include_dir(), np.concatenate(consts),
+                                      unit_arch, prefix=PREFIX)
+        lib = jax_ffi.load_library(path)
+        for unit, c in enumerate(consts):
+            c = np.ascontiguousarray(c, np.float32)
+            lib.soft_set_constants(ctypes.c_int(unit), ctypes.c_void_p(c.ctypes.data), ctypes.c_longlong(len(c)))
+        if terrain is not None:
+            dist_query.jax_terrain_hooks(lib, [jax_ffi._tag(VARIANT)], who="nablaengine.soft_adjoint")
+        self.info, self.width, self._lib = info, float(np.float32(precontact_width)), lib
+        self._target = f"dk_soft_bwd_{key[:8]}_{id(self):x}"
+        jax.ffi.register_ffi_target(self._target, jax.ffi.pycapsule(lib.DkSoftBwd), platform="CUDA")
+
+    def backward(self, tape, friction, com, g_qpos, g_qvel, *, substeps, stickslip=0.0, liftoff=0.0, limit=0.0,
+                 frictionloss=0.0, precontact_solimp=None, contact_stop_grad=False):
+        """jax_ffi.backward of a tape with the softened rows: (g_qpos, g_qvel, g_ctrl, info), then g_params and g_friction
+        in a build with params. The softnesses are MJX's (0: hard rows), precontact_solimp its 5 values, whose width is
+        the build's precontact_width."""
+        import jax
+        import jax.numpy as jnp
+        solimp = (0.0,) * 5 if precontact_solimp is None else tuple(float(x) for x in precontact_solimp)
+        soft = np.array((stickslip, liftoff, limit, frictionloss) + solimp, np.float32)
+        if len(soft) != 9 or not np.isfinite(soft).all() or (soft[:4] < 0).any():
+            raise ValueError("soft_adjoint: softnesses must be finite and >= 0, precontact_solimp 5 finite values")
+        if float(soft[6]) != self.width:
+            raise ValueError(f"soft_adjoint: a precontact width of {soft[6]} m, but the build's is {self.width} m")
+        B, f32, info = tape.shape[0], jnp.float32, self.info
+        nu, npw = info["nu"], info["param_words"]
+        outs = [jax.ShapeDtypeStruct((B, n), f32) for n in (info["nq"], info["nv"], nu + (npw + 1 if npw else 0))]
+        call = jax.ffi.ffi_call(self._target, outs + [jax.ShapeDtypeStruct((B,), jnp.int32)])
+        gq, gv, gu, flags = call(tape, friction, com, g_qpos, g_qvel, substeps=np.int32(substeps), soft=soft,
+                                 stop_grad=np.int32(bool(contact_stop_grad)))
+        if npw:
+            return gq, gv, gu[:, :nu], flags, gu[:, nu:nu + npw], gu[:, nu + npw]
+        return gq, gv, gu, flags
