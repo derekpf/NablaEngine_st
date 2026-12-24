@@ -50,7 +50,7 @@ def check(m, params, com_body, terrain=None):
     g = size_geom(m, params, com_body)
     if terrain is not None:
         from nablaengine import terrain as _terrain
-        if any(int(x) == g for x, _, _ in _terrain.robot_terrain_geoms(m, [], terrain.geoms)):
+        if any(int(x) == g for x, _, _ in _terrain.robot_terrain_geoms(m, [], terrain.geoms, terrain.floors)):
             raise ValueError("PhysicsParams object_size: the object geom against the terrain is not supported")
 
 

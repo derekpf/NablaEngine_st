@@ -235,7 +235,7 @@ def engine_text(m, foot_pairs, com_body, max_contacts=None, max_rows=None, terra
         from nablaengine import terrain as _terrain
         if getattr(terrain, "terrain_sand", False):
             raise ValueError(f"{who}: TerrainConfig.terrain_sand is not supported in this build")
-        ter = (terrain, _terrain.robot_terrain_geoms(m, foot_pairs, terrain.geoms))
+        ter = (terrain, _terrain.robot_terrain_geoms(m, foot_pairs, terrain.geoms, terrain.floors))
     consts, lays, sizes = adjoint.engine_constants(m, foot_pairs, com_body, **({"terrain": ter} if ter else {}))
     load = host.loader(lays, sizes)
     load = re.sub(r"cudaMemcpyToSymbol\(([^;]*)\);", r"cudaMemcpyToSymbolAsync(\1, 0, cudaMemcpyHostToDevice, st);", load)

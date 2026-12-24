@@ -39,6 +39,7 @@ pairs ([engines.md](engines.md)). Materials, sand and moving object slots are fo
 | `geoms` | `"feet"` | `"feet"`: the geoms of the foot-floor pairs; `"body"`: every robot geom with a floor pair; or a list of geom names / ids, each with a floor pair. Spheres, capsules and boxes (boxes not in the native mode) |
 | `floor` | `False` | keep the model's floor plane pairs as well |
 | `mode` | `"analytic"` | heightfield contacts: `"analytic"`, `"native"` or `"mujoco"` |
+| `floors` | none | one plane geom per terrain element (the boxes, then the heightfields): a geom collides with an element where it has a pair with the element's floor, with that pair's parameters; other planes keep their pairs (forest engine). Without it every geom collides with every element |
 | `cap_points` | `3` | heightfield sample points per capsule (analytic mode) |
 | `maxcon` | the model's | contact capacity per world; worlds beyond it are flagged and counted |
 | `objects` | `0` | per-world kinematic box slots, posed through `com` ([sensors.md](sensors.md)) |
@@ -78,6 +79,9 @@ by pair, terrain element and contact index, so results depend only on the contac
   foot on rough terrain has up to 14, so leave room in `maxcon`. Against MuJoCo 3.17 (float64), contacts agree within
   1e-6 and the step's gradients within 6e-5. For boxes that is with exact contacts put into MuJoCo's step: its native
   convex collision reports up to 3 mm too little depth for a box in a prism (`mjDSBL_NATIVECCD`'s libccd does not).
+
+A contact's point lies on both shapes. Where a face or edge of a box is parallel to one of a prism, all their common
+points are equally deep, and the point taken can be another than MuJoCo's.
 
 The gradient follows a contact point along a prism's edge and along a capsule's axis; where the native mode ends a
 capsule's contact at a triangle's border it is differentiated as fixed to the capsule.

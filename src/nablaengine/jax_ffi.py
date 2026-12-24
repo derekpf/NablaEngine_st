@@ -1035,7 +1035,8 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
         foot_offset = load("nablaengine.forest_engine", FOREST, "foot_offset")
         if foot_offset.active(params):
             from nablaengine import terrain as _tr
-            foot_offset.check(m, params, foot_pairs, (terrain, _tr.robot_terrain_geoms(m, foot_pairs, terrain.geoms))
+            foot_offset.check(m, params, foot_pairs,
+                              (terrain, _tr.robot_terrain_geoms(m, foot_pairs, terrain.geoms, terrain.floors))
                               if terrain is not None else None, surrogate)
         params = foot_offset.resolve(m, params)
         if "object_size" in params.fields:
@@ -1064,6 +1065,8 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
         from nablaengine import terrain as _terrain
         if getattr(terrain, "object_velocity", False) and bam is not None:
             raise ValueError("TerrainConfig.object_velocity: not with the BAM servo model")
+        if terrain.floors is not None and not E.forest:
+            raise ValueError("TerrainConfig.floors: the forest engine only (engines.prefer_forest or DK_ENGINE=forest)")
         if getattr(terrain, "terrain_material", False) and not E.forest:
             raise ValueError("TerrainConfig.terrain_material: the forest engine only (this model goes to the G1 engine; "
                              "engines.prefer_forest or DK_ENGINE=forest)")
@@ -1080,7 +1083,7 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
         if getattr(terrain, "object_velocity", False) and not E.forest:
             raise ValueError("TerrainConfig.object_velocity: the forest engine only (this model goes to the G1 engine; "
                              "engines.prefer_forest or DK_ENGINE=forest)")
-        ter = (terrain, _terrain.robot_terrain_geoms(m, foot_pairs, terrain.geoms))
+        ter = (terrain, _terrain.robot_terrain_geoms(m, foot_pairs, terrain.geoms, terrain.floors))
         if terrain.mode == "native" and any(int(m.geom_type[g]) == mujoco.mjtGeom.mjGEOM_BOX for g, _, _ in ter[1]):
             raise ValueError("box robot geoms against the terrain: TerrainConfig(mode='analytic') or mode='mujoco' "
                              "(the native mode's prisms collide spheres and capsules)")
@@ -1528,10 +1531,18 @@ def _build(units, defines, arch, include, consts, unit_arch=None, prefix="libdk_
     return out, True, key
 
 
+def _load(path):
+    """The library at path; a copy of it (with globals of its own: constants, terrain) if this process loaded path."""
+    if all(st["info"]["path"] != str(path) for st in _LIBS.values()):
+        return ctypes.cdll.LoadLibrary(str(path))
+    with tempfile.TemporaryDirectory(prefix="nablaengine_") as d:  # (a loaded library outlives its file)
+        return ctypes.cdll.LoadLibrary(shutil.copy(path, d))
+
+
 def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=None, params=None, max_contacts=None,
          max_rows=None, motor_limits=None, contact_forces=False, actuator=None, contact_surrogate=False,
          foot_wrench=None, contact_frame=False, contact_grad=False, noslip_pairs=None, foot_normal=False,
-         capacity_diag=False):
+         capacity_diag=False, instance=None):
     """Load the library for the model (build it on first use), hand it the model constants and register the FFI
     targets, and make it the current library (select()); idempotent (a call with no arguments returns the current
     library; one for a model and options already loaded makes that library current again; another model or build
@@ -1587,7 +1598,9 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
     with two more forward info words per world, info (B, 6) (info["info_words"]): the contacts found and the
     constraint rows needed before the capacities truncate them, each the largest over the call's substeps
     (capacity_counts(); forest_engine.capacity_diag; docs/api.md "Capacity diagnostics"); the state, tape, contacts
-    and gradients bitwise those of the build without it."""
+    and gradients bitwise those of the build without it. instance: a name for a library state of its own (loaded from
+    the same build, with its own info["key"]): a library holds one terrain, so models that differ only in their terrain
+    each take an instance."""
     from nablaengine import _backend
     if _backend.name() == "metal":
         raise ImportError("nablaengine.jax_ffi: JAX is not supported on Apple GPUs; use nablaengine.torch_ffi")
@@ -1601,7 +1614,7 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
         if (_STATE and model_dir is None and model is None and terrain is None and not params and max_contacts is None
                 and max_rows is None and act is None and not contact_forces and not contact_surrogate
                 and foot_wrench is None and not contact_frame and not contact_grad
-                and noslip_pairs is None and not foot_normal and not capacity_diag):
+                and noslip_pairs is None and not foot_normal and not capacity_diag and instance is None):
             return _STATE["info"]
         m, fp, com = _model(model_dir, model, foot_pairs, com_body)
         E = engines.modules(m)
@@ -1638,12 +1651,15 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
                             con_words(m, contact_forces), contact_info(m, cspec), bool(contact_surrogate),
                             bool(contact_grad), bool(capacity_diag), list(nsp) if nsp is not None else None,
                             [mc, nefc], list(g1_step.clamp_implicit()) if hasattr(g1_step, "clamp_implicit") else None,
-                            _tree_chol_info(E, m)], sort_keys=True, default=str)
+                            _tree_chol_info(E, m)] + ([instance] if instance is not None else []), sort_keys=True,
+                           default=str)
         if ident in _LIBS:
             _use(_LIBS[ident])
             return _STATE["info"]
         path, built, key = _build(units, defines, arch, jax.ffi.include_dir(), consts, unit_arch or None)
-        lib = ctypes.cdll.LoadLibrary(str(path))
+        if instance is not None:
+            key = hashlib.sha256(f"{key}/{instance}".encode()).hexdigest()[:20]
+        lib = _load(path)
         STATS["loads"] += 1
         lib.dk_set_constants.argtypes = [ctypes.c_void_p, ctypes.c_longlong]
         c = np.ascontiguousarray(consts, np.float32)
@@ -1742,6 +1758,7 @@ def set_terrain(terrain, devices=None, cell=1.0):
     init()
     if not _STATE["info"].get("terrain"):
         raise RuntimeError("nablaengine.jax_ffi: set_terrain needs a terrain build: init(terrain=TerrainConfig(...))")
+    terrain.check_floors(_STATE["info"]["terrain"].get("floors"))
     packed = terrain.pack(cell)
     _terrain_material_check(packed)
     packed["material"] = terrain.material_upload(_STATE["info"].get("terrain"))

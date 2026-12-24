@@ -111,8 +111,12 @@ class TerrainConfig:
     cap_points: heightfield samples per capsule; mode: heightfield contacts, "analytic" (sample points against the
     triangle below), "native" (MuJoCo's prisms, each measured exactly, at most 4 contacts per geom and heightfield:
     step.py, TERRAIN_HF_NATIVE) or "mujoco" (every prism's contact, as MuJoCo's mjc_ConvexHField: step.py,
-    TERRAIN_HF_ALL); maxcon: contact capacity per world (None: the model's, step.maxcon); objects: per-world box slots (OBJ_WORDS floats each: pos, rot row major, half
-    sizes; half size 0 = absent) given with each step after the COM offset, com (B, 3 + OBJ_WORDS objects): kinematic
+    TERRAIN_HF_ALL); floors: the plane geoms (names / ids) that stand for the terrain's elements, one for each element in
+    order (the boxes, then the heightfields; Terrain.from_model's are in geom order): a geom collides with an element
+    where it has a pair with the element's floor, with that pair's contact parameters, and the other planes keep their
+    pairs (the forest engine, without object slots). None: every geom collides with every element with its floor pair's
+    parameters; maxcon: contact capacity per world (None: the model's, step.maxcon); objects: per-world box slots
+    (OBJ_WORDS floats each: pos, rot row major, half sizes; half size 0 = absent) given with each step after the COM offset, com (B, 3 + OBJ_WORDS objects): kinematic
     obstacles / targets whose poses the caller sets per world at any step (no recompilation), colliding with the same
     robot geoms as the terrain (pack_com); object_velocity (forest engine): each slot also has motion words
     (OBJ_VEL_WORDS, pack_com's velocities, slot_velocity): v, w the slot's rigid velocity (world frame, v at its
@@ -144,6 +148,7 @@ class TerrainConfig:
     cap_points: int = 3
     mode: str = "analytic"
     maxcon: int = None
+    floors: tuple = None
     objects: int = 0
     object_velocity: bool = False
     object_material: bool = False
@@ -164,6 +169,11 @@ class TerrainConfig:
                                  for g in gs):
                 raise ValueError(f"TerrainConfig.geoms {self.geoms!r}: a non-empty list of geom names (str) or ids (int)")
             self.geoms = tuple(g if isinstance(g, str) else int(g) for g in gs)
+        if self.floors is not None:
+            self.floors = tuple(g if isinstance(g, str) else int(g) for g in self.floors)
+            if not self.floors or self.objects or self.floor:
+                raise ValueError("TerrainConfig.floors: one plane geom per terrain element, without object slots and "
+                                 "floor=True")
         if not 0 <= int(self.objects) <= MAX_OBJECTS:
             raise ValueError(f"TerrainConfig.objects {self.objects}: 0 .. {MAX_OBJECTS}")
         if self.object_velocity and not int(self.objects):
@@ -178,6 +188,8 @@ class TerrainConfig:
     def key(self):
         k = dict(geoms=self.geoms if isinstance(self.geoms, str) else list(self.geoms), floor=self.floor, cap_points=self.cap_points, mode=self.mode,
                  maxcon=self.maxcon)
+        if self.floors is not None:
+            k["floors"] = list(self.floors)
         if self.objects:
             k["objects"] = int(self.objects)
         if self.object_velocity:
@@ -344,6 +356,12 @@ class Terrain:
             out.append([h[0] - ext[0], h[1] - ext[1], h[0] + ext[0], h[1] + ext[1]])
         return np.asarray(out, np.float64).reshape(-1, 4)
 
+    def check_floors(self, floors):
+        """ValueError unless a build with these TerrainConfig.floors (None: none) has a floor for each element."""
+        n = len(self.boxes) + len(self.hf_head)
+        if floors is not None and len(floors) != n:
+            raise ValueError(f"set_terrain: {n} terrain elements, TerrainConfig.floors names {len(floors)}")
+
     def pack(self, cell=1.0):
         """Device arrays: boxes float32 (nbox, 15), heightfield headers float32 (nhf, 16) and ints int32 (nhf, 4), data
         float32, and the broad-phase grid: grid float32 [x0, y0, 1 / cell, nx, ny, nbox], cell_start int32 (nx ny + 1),
@@ -397,11 +415,21 @@ def _geom_ids(m, geoms):
     return out
 
 
-def robot_terrain_geoms(m, foot_pairs, which):
+def floor_elements(m, floors):
+    """(npair,) the terrain element whose floor each contact pair is with (TerrainConfig.floors), -1 for the others."""
+    element = {g: e for e, f in enumerate(floors) for g in _geom_ids(m, [f])}
+    if len(element) != len(floors) or any(m.geom_type[g] != mujoco.mjtGeom.mjGEOM_PLANE for g in element):
+        raise ValueError(f"TerrainConfig.floors {floors!r}: a plane geom of its own for each terrain element")
+    return np.array([element.get(int(g1), element.get(int(g2), -1)) for g1, g2 in zip(m.pair_geom1, m.pair_geom2)],
+                    np.int64)
+
+
+def robot_terrain_geoms(m, foot_pairs, which, floors=None):
     """[(robot geom, its floor pair index, foot flag)] of the geoms that collide with the terrain: which = "feet" (the
     foot-floor pairs' robot geoms), "body" (every robot geom with a floor pair) or a list of geom names / ids (each
-    with a floor pair), in floor-pair order."""
+    with a floor pair), in floor-pair order; floors (TerrainConfig.floors): the pairs with these planes only."""
     foot = set(int(p) for p in foot_pairs)
+    element = floor_elements(m, floors) if floors is not None else None
     sel = None
     if not isinstance(which, str):
         sel = set(_geom_ids(m, which))
@@ -411,7 +439,7 @@ def robot_terrain_geoms(m, foot_pairs, which):
     for p in range(m.npair):
         g1, g2 = int(m.pair_geom1[p]), int(m.pair_geom2[p])
         t1, t2 = int(m.geom_type[g1]), int(m.geom_type[g2])
-        if mujoco.mjtGeom.mjGEOM_PLANE not in (t1, t2):
+        if mujoco.mjtGeom.mjGEOM_PLANE not in (t1, t2) or (element is not None and element[p] < 0):
             continue
         g = g2 if t1 == mujoco.mjtGeom.mjGEOM_PLANE else g1
         if (sel is None and which == "feet" and p not in foot) or (sel is not None and g not in sel):

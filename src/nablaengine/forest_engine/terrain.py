@@ -106,7 +106,19 @@ def defines(m, terrain):
             f"#define OBJ_E0 {T.OBJ_E0}  // the element index of object slot 0\n"
             "#ifndef TERRAIN_SORT\n#define TERRAIN_SORT 1  // contacts sorted by (pair, element, slot)\n#endif\n"
             + ("#define OBJ_VEL 1  // the object slots' velocities (com after the slots) enter their contacts\n"
-               if cfg.object_velocity else ""))
+               if cfg.object_velocity else "")
+            + (floors_table(m, terrain) if cfg.floors is not None else ""))
+
+
+def floors_table(m, terrain):
+    """TerrainConfig.floors: each pair's terrain element (-1: none) and each terrain geom's."""
+    from nablaengine import terrain as T
+    cfg, tg = terrain
+    element = T.floor_elements(m, cfg.floors)
+    row = lambda x: ", ".join(str(int(e)) for e in x)
+    return ("#define TERRAIN_FLOORS 1\n"
+            f"__device__ const short c_tfloor[{m.npair}] = {{{row(element)}}};  // each pair's terrain element, else -1\n"
+            f"__device__ const short c_telem[NTG] = {{{row(element[p] for _, p, _ in tg)}}};  // each terrain geom's\n")
 
 
 def _sub1(text, a, b, what):
@@ -255,7 +267,9 @@ __device__ DK_INL_COLLIDE void collide_pair(S& s, int pair) {""", None),
 #if FLOOR_G >= 0
     const float* n = fn;""",
      """  if (PPLANE(pr)) {
-#if !TERRAIN_FLOOR
+#if TERRAIN_FLOORS
+    if (c_tfloor[pr] >= 0) return false;  // (terrain build: the terrain element replaces its floor)
+#elif !TERRAIN_FLOOR
     return false;  // (terrain build: the terrain replaces the floor)
 #endif
 #if FLOOR_G >= 0

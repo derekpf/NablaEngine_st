@@ -217,7 +217,8 @@ def build(arch, model_dir=None, model=None, foot_pairs=None, set_current=True, t
     if terrain is not None:
         from nablaengine import terrain as _terrain
         set_current = False
-        tgeoms = [[int(g), int(p), int(f)] for g, p, f in _terrain.robot_terrain_geoms(m, fp, terrain.geoms)]
+        tgeoms = [[int(g), int(p), int(f)]
+                  for g, p, f in _terrain.robot_terrain_geoms(m, fp, terrain.geoms, terrain.floors)]
     units = {k: v for k, v in plan["units"].items() if k != "dk_ffi.cu"}
     defines = {k: v for k, v in plan["defines"].items() if k in units}
     unit_arch = {k: v for k, v in (plan["unit_arch"] or {}).items() if k in units}
@@ -429,6 +430,7 @@ def set_terrain(terrain, device=None, cell=1.0):
     init(dev)
     if "set_terrain" not in _STATE["fns"]:
         raise _err("set_terrain needs a terrain build: init(terrain=TerrainConfig(...))", RuntimeError)
+    terrain.check_floors(_STATE["info"]["terrain"].get("floors"))
     packed = terrain.pack(cell)
     from nablaengine import jax_ffi
     jax_ffi._terrain_material_check(packed, _STATE["info"])

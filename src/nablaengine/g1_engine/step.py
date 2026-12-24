@@ -3234,7 +3234,8 @@ __device__ __forceinline__ void hf_box_pose(const float* hh, const float* gp, co
 // over the separating axes (the faces of both and the products of their edges)
 __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, const float* R, const float* sz, HfCon* o) {
   const int ev[9][2] = HF_EV;
-  float P[6][3], A[3][3];  // the prism's vertices (0..2 top, 3..5 bottom) from the box's centre; the box's axes
+  float P[6][3], A[3][3], F[5][3];  // the prism's vertices (0..2 top, 3..5 bottom) from the box's centre; the box's axes;
+                                    // the prism's face normals (top, sides, bottom)
   for (int i = 0; i < 3; i++)
     for (int k = 0; k < 3; k++) {
       P[i][k] = RSUB(v[i][k], c[k]);
@@ -3243,6 +3244,7 @@ __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, cons
     }
   float best = 3.4e38f, n[3] = {0.f, 0.f, 1.f};
   int type = HF_FACE, ip = 0, ib = 0;  // the prism's vertex / edge, the box's axis of the best one
+  const float support = 1e-5f, tie = 1e-7f;  // float32 leaves an edge's two ends some 1e-7 apart along u; a face wins a tie
   // the box's extent along u to either side of its centre
   auto extent = [&](const float* u) {
     float e = 0.f;
@@ -3265,6 +3267,7 @@ __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, cons
       const float il = rsqrtf(dot3_rn(u, u));
       for (int k = 0; k < 3; k++) u[k] = RMUL(u[k], il);
     }
+    for (int k = 0; k < 3; k++) F[f][k] = u[k];
     const float depth = RADD(dot3_rn(u, P[f == 4 ? 3 : (f ? f - 1 : 0)]), extent(u));
     if (!(depth > 0.f)) return false;
     if (depth < best) take(depth, u, 1.f, HF_FACE, 0, 0);
@@ -3296,35 +3299,81 @@ __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, cons
       for (int p = 0; p < 6; p++) { const float x = dot3_rn(u, P[p]); hi = fmaxf(hi, x); lo = fminf(lo, x); }
       const float x = dot3_rn(u, p0), ex = extent(u), dh = RADD(hi, ex), dl = RSUB(ex, lo);
       if (!(dh > 0.f && dl > 0.f)) return false;
-      // (support: float32 leaves the edge's two ends some 1e-7 apart along u; tie: a face wins one)
-      const float support = 1e-5f, tie = 1e-7f;
       if (x >= hi - support && dh < best - tie) take(dh, u, 1.f, HF_EDGE + j, j, i);
       if (x <= lo + support && dl < best - tie) take(dl, u, -1.f, HF_EDGE + j, j, i);
     }
   }
-  float q[3] = {0.f, 0.f, 0.f}, side = 0.5f;  // the contact's midpoint: q + side best n
-  if (type == HF_BOX) {
-    side = -0.5f;
-    for (int k = 0; k < 3; k++) q[k] = P[ip][k];
-  } else {  // the box's lowest corner along n, or its lowest edge along axis ib and the point closest to the prism's
-    for (int i = 0; i < 3; i++) {
-      if (type >= HF_EDGE && i == ib) continue;
-      const float s = dot3_rn(n, A[i]) > 0.f ? -sz[i] : sz[i];
-      for (int k = 0; k < 3; k++) q[k] = RFMA(s, A[i][k], q[k]);
+  // The contact: a point q of the box whose prism point q + best n is on the prism.
+  float q[3];
+  auto touches = [&]() {
+    for (int i = 0; i < 3; i++)
+      if (fabsf(dot3_rn(A[i], q)) > sz[i] + support) return false;
+    for (int f = 0; f < 5; f++) {
+      const float* p0 = P[f == 4 ? 3 : (f ? f - 1 : 0)];
+      const float x[3] = {RFMA(best, n[0], RSUB(q[0], p0[0])), RFMA(best, n[1], RSUB(q[1], p0[1])),
+                          RFMA(best, n[2], RSUB(q[2], p0[2]))};
+      if (dot3_rn(F[f], x) > support) return false;
     }
-    if (type >= HF_EDGE) {
-      const float *p0 = P[ev[ip][0]], *p1 = P[ev[ip][1]];
-      float g[3], w[3];
-      for (int k = 0; k < 3; k++) { o->e1[k] = RSUB(p1[k], p0[k]); o->e2[k] = A[ib][k]; w[k] = RSUB(p0[k], q[k]); }
-      cross_rn(o->e1, n, g);
-      const float t = dot3_rn(w, g) / dot3_rn(o->e2, g);
-      for (int k = 0; k < 3; k++) q[k] = RFMA(t, o->e2[k], q[k]);
+    return true;
+  };
+  auto vertex = [&](int p) {  // against the prism's vertex p
+    for (int k = 0; k < 3; k++) q[k] = RFMS(best, n[k], P[p][k]);
+  };
+  auto corner = [&](int c, int skip) {  // the box's corner c (bit i: the + side of axis i), without axis skip
+    for (int k = 0; k < 3; k++) q[k] = 0.f;
+    for (int i = 0; i < 3; i++)
+      if (i != skip)
+        for (int k = 0; k < 3; k++) q[k] = RFMA(c >> i & 1 ? sz[i] : -sz[i], A[i][k], q[k]);
+  };
+  auto edges = [&](int j, int i, int c) {  // where the box's edge along axis i at corner c crosses the prism's edge j
+    const float *p0 = P[ev[j][0]], *p1 = P[ev[j][1]];
+    float e[3], g[3], w[3];
+    corner(c, i);
+    for (int k = 0; k < 3; k++) { e[k] = RSUB(p1[k], p0[k]); w[k] = RSUB(p0[k], q[k]); }
+    cross_rn(e, n, g);
+    const float d = dot3_rn(A[i], g);
+    if (RMUL(d, d) <= RMUL(1e-8f, dot3_rn(e, e))) return false;  // parallel
+    const float t = dot3_rn(w, g) / d;
+    for (int k = 0; k < 3; k++) q[k] = RFMA(t, A[i][k], q[k]);
+    return true;
+  };
+  int low = 0;  // the box's lowest corner along n
+  for (int i = 0; i < 3; i++) low |= (dot3_rn(n, A[i]) <= 0.f) << i;
+  if (type == HF_BOX) vertex(ip);
+  else if (type == HF_FACE) corner(low, -1);
+  else edges(ip, ib, low);
+  if (!touches()) {
+    // a face or edge of the box parallel to one of the prism's: their other points are as deep; take one on both
+    const int type0 = type, ip0 = ip, ib0 = ib;
+    bool found = false;
+    for (int stage = 0; stage < 3 && !found; stage++) {
+      if (stage == 1) {
+        for (int e = 0; e < 9 * 12 && !found; e++) {
+          ip = e / 12; ib = e % 3; type = HF_EDGE + ip;
+          const int c = e / 3 % 4;  // the signs of the two other axes
+          found = edges(ip, ib, (c >> 1) << (ib + 2) % 3 | (c & 1) << (ib + 1) % 3) && touches();
+        }
+      } else if ((type0 == HF_FACE) == (stage == 0)) {
+        type = HF_FACE;
+        for (int c = 0; c < 8 && !found; c++) { corner(c, -1); found = touches(); }
+      } else {
+        type = HF_BOX;
+        for (int p = 0; p < 6 && !found; p++) { ip = p; vertex(p); found = touches(); }
+      }
+    }
+    if (!found) {  // (rounding)
+      type = type0; ip = ip0; ib = ib0;
+      if (type == HF_BOX) vertex(ip);
+      else if (type == HF_FACE) corner(low, -1);
+      else edges(ip, ib, low);
     }
   }
+  if (type >= HF_EDGE)
+    for (int k = 0; k < 3; k++) { o->e1[k] = RSUB(P[ev[ip][1]][k], P[ev[ip][0]][k]); o->e2[k] = A[ib][k]; }
   o->dist = -best; o->t = 0.f; o->type = type;
   for (int k = 0; k < 3; k++) {
-    o->n[k] = n[k]; o->q[k] = RADD(q[k], c[k]);
-    o->pos[k] = RFMA(RMUL(side, best), n[k], o->q[k]);
+    o->n[k] = n[k]; o->q[k] = RADD(type == HF_BOX ? P[ip][k] : q[k], c[k]);
+    o->pos[k] = RFMA(RMUL(0.5f, best), n[k], RADD(q[k], c[k]));
   }
   return true;
 }
@@ -3753,6 +3802,9 @@ __device__ void collide_terrain(S& s, int lane) {
       for (int c = c0; c <= c1; c++)
         for (int k = g_ter.cstart[r * nx + c]; k < g_ter.cstart[r * nx + c + 1]; k++) {
           int e = g_ter.citems[k];
+#if TERRAIN_FLOORS
+          if (e != c_telem[t]) continue;
+#endif
           if (c != max(c0, g_ter.ecell[2 * e]) || r != max(r0, g_ter.ecell[2 * e + 1])) continue;  // once per element
           if (e < nbox) terrain_box(s, pair, g, e);
           else terrain_hfield(s, pair, g, e - nbox, nbox);

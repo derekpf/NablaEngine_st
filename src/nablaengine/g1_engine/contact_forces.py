@@ -496,5 +496,5 @@ def pair_geoms(m, foot_pairs=(), terrain=None):
         out.append((g2, g1) if int(m.geom_type[g1]) > int(m.geom_type[g2]) else (g1, g2))
     if terrain is not None:
         from nablaengine import terrain as _terrain
-        out += [(-1, int(g)) for g, _, _ in _terrain.robot_terrain_geoms(m, foot_pairs, terrain.geoms)]
+        out += [(-1, int(g)) for g, _, _ in _terrain.robot_terrain_geoms(m, foot_pairs, terrain.geoms, terrain.floors)]
     return np.asarray(out, np.int64).reshape(-1, 2)
