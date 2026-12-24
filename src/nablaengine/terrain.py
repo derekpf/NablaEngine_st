@@ -108,10 +108,10 @@ class TerrainConfig:
     geom with a floor pair) or a list of robot geoms (names or geom ids; each needs a floor pair, whose parameters its
     terrain contacts take). The terrain broad phase handles one geom per lane of a warp: up to 32 geoms take one pass,
     more a second (the G1's "body" has 33: a list of at most 32 avoids the second pass); floor: keep the model's floor plane pairs too (a terrain usually has its own ground);
-    cap_points: heightfield samples per capsule; mode: heightfield contacts, "analytic"
-    (sample points against the triangle below) or "native" (MuJoCo's prisms, each measured
-    exactly, at most 4 contacts per geom and heightfield: step.py, TERRAIN_HF_NATIVE); maxcon: contact capacity per
-    world (None: the model's, step.maxcon); objects: per-world box slots (OBJ_WORDS floats each: pos, rot row major, half
+    cap_points: heightfield samples per capsule; mode: heightfield contacts, "analytic" (sample points against the
+    triangle below), "native" (MuJoCo's prisms, each measured exactly, at most 4 contacts per geom and heightfield:
+    step.py, TERRAIN_HF_NATIVE) or "mujoco" (every prism's contact, as MuJoCo's mjc_ConvexHField: step.py,
+    TERRAIN_HF_ALL); maxcon: contact capacity per world (None: the model's, step.maxcon); objects: per-world box slots (OBJ_WORDS floats each: pos, rot row major, half
     sizes; half size 0 = absent) given with each step after the COM offset, com (B, 3 + OBJ_WORDS objects): kinematic
     obstacles / targets whose poses the caller sets per world at any step (no recompilation), colliding with the same
     robot geoms as the terrain (pack_com); object_velocity (forest engine): each slot also has motion words
@@ -170,8 +170,9 @@ class TerrainConfig:
             raise ValueError("TerrainConfig.object_velocity: needs object slots (objects > 0)")
         if self.object_material and not int(self.objects):
             raise ValueError("TerrainConfig.object_material: needs object slots (objects > 0)")
-        if self.mode not in ("analytic", "native"):
-            raise ValueError(f"TerrainConfig.mode {self.mode!r}: 'analytic' (sample points) or 'native' (prisms)")
+        if self.mode not in ("analytic", "native", "mujoco"):
+            raise ValueError(f"TerrainConfig.mode {self.mode!r}: 'analytic' (sample points), 'native' (prisms) or "
+                             "'mujoco' (every prism's contact)")
         self.sand_other = tuple(float(x) for x in sand_fields(*self.sand_other))
 
     def key(self):
@@ -189,6 +190,11 @@ class TerrainConfig:
             k["terrain_sand"] = True
             k["sand_other"] = list(self.sand_other)
         return k
+
+    @property
+    def prisms(self):
+        """Whether the heightfield contacts are the prisms' (modes "native" and "mujoco"), not sample points."""
+        return self.mode != "analytic"
 
     def velocity_words(self):
         """Floats per world of the slots' velocities (object_velocity: OBJ_VEL_WORDS per slot), else 0."""

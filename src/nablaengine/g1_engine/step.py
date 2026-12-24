@@ -394,7 +394,8 @@ def step_header(m, max_contacts=None, terrain=None, max_rows=None):
         ter = (f"#define HAS_TERRAIN 1\n#define NTG {len(tg)}  // robot geoms that collide with the terrain\n"
                f"#define TERRAIN_FLOOR {int(cfg.floor)}  // keep the model's floor plane pairs\n"
                f"#define TERRAIN_CAP_PTS {int(cfg.cap_points)}  // heightfield samples per capsule\n"
-               f"#define TERRAIN_HF_NATIVE {int(cfg.mode == 'native')}  // heightfield contacts per prism\n"
+               f"#define TERRAIN_HF_NATIVE {int(cfg.prisms)}  // heightfield contacts per prism\n"
+               f"#define TERRAIN_HF_ALL {int(cfg.mode == 'mujoco')}  // every prism's contact (mjc_ConvexHField)\n"
                f"#define TERRAIN_NOBJ {int(cfg.objects)}  // per-world object slots (after the COM offset in com)\n"
                f"#define COM_WORDS {cfg.com_words()}  // floats per world of the com input\n"
                f"#define OBJ_E0 {_terrain_mod().OBJ_E0}  // the element index of object slot 0\n"
@@ -2707,7 +2708,8 @@ __device__ __noinline__ bool terrain_hfield_point(int j, int gt, const float* sz
 //  - intersecting the prism: the minimum translation by the separating axes (face normals, axis x edge directions),
 //    at the core's deepest point along it (the middle of the core where the core is parallel to the face).
 // On a flat heightfield this gives the plane's contacts (a capsule: its two ends). Contact types for the adjoint:
-// HF_FACE (constant normal), HF_POINT (normal from a fixed prism point q to the core point), HF_DEEP (constant normal).
+// HF_FACE (constant normal), HF_POINT (normal from a prism vertex q to the core point), HF_EDGE + i (from the point q of
+// prism edge i, which follows the core point along it), HF_DEEP (constant normal).
 // The geom's core, the prisms' vertices, the prism routine (hf_prism) and a chosen contact's geometry are written with
 // the explicit roundings (RMUL, RADD, RFMA: source.py) and inlined into the forward (hfield_native) and the adjoint's
 // replay (hfield_native_one): each copy computes the same bits in any kernel, compilation unit or -fmad setting. Inlined,
@@ -2717,6 +2719,9 @@ __device__ __noinline__ bool terrain_hfield_point(int j, int gt, const float* sz
 #define HF_FACE 0
 #define HF_POINT 1
 #define HF_DEEP 2
+#define HF_BOX 3   // a prism vertex q against a box face (hf_prism_box)
+#define HF_EDGE 4  // + the prism edge's index (HF_EV)
+#define HF_EV {{0, 1}, {1, 2}, {2, 0}, {3, 4}, {4, 5}, {5, 3}, {0, 3}, {1, 4}, {2, 5}}  // vertices 0..2 top, 3..5 bottom
 #define HF_MIN_NEXT 1e-3f  // MuJoCo Warp's MIN_DIST_TO_NEXT_CONTACT (here a candidate below it is never taken)
 
 struct HfCand {  // a candidate (hfield frame): the core point x = a + t d, its prism point x - (dist + r) n
@@ -2728,6 +2733,7 @@ struct HfCon {  // a chosen contact (hfield frame): pos midway between the prism
   float dist, pos[3], n[3], q[3], t;
   int type;
   unsigned pid;
+  float e1[3], e2[3];  // HF_EDGE: the prism edge's direction (the replay's; hf_edge) and, of a box, its own edge's
 };
 
 __device__ __forceinline__ void hf_mtv3(const float* R, const float* v, float* o) {  // R^T v (R row major)
@@ -2767,7 +2773,7 @@ __device__ __forceinline__ void hf_prism(const float (*v)[3], float zb, const fl
     for (int k = 0; k < 3; k++) { P[i][k] = v[i][k]; P[3 + i][k] = k == 2 ? zb : v[i][k]; }
   // faces: 0 top (P0 P1 P2), 1 bottom (P3 P5 P4), 2..4 sides (Pi Pj P3+j P3+i), outward normals
   const int fv[5][4] = {{0, 1, 2, -1}, {3, 5, 4, -1}, {0, 3, 4, 1}, {1, 4, 5, 2}, {2, 5, 3, 0}};
-  const int ev[9][2] = {{0, 1}, {1, 2}, {2, 0}, {3, 4}, {4, 5}, {5, 3}, {0, 3}, {1, 4}, {2, 5}};
+  const int ev[9][2] = HF_EV;
   float fn[5][3], hA[5], hd[5];  // normal; h(t) = hA + t hd
 #pragma unroll
   for (int f = 0; f < 5; f++) {
@@ -2860,6 +2866,7 @@ __device__ __forceinline__ void hf_prism(const float (*v)[3], float zb, const fl
     }
   }
   float bd = 3.4e38f, bx[3] = {0.f, 0.f, 0.f}, bq[3] = {0.f, 0.f, 0.f}, bt = 0.f;
+  int type = HF_POINT;
 #pragma unroll
   for (int i = 0; i < 9; i++) {
     const float *q0 = P[ev[i][0]], *q1 = P[ev[i][1]];
@@ -2869,12 +2876,15 @@ __device__ __forceinline__ void hf_prism(const float (*v)[3], float zb, const fl
 #pragma unroll
     for (int k = 0; k < 3; k++) { x[k] = RFMA(s, d[k], a[k]); q[k] = RFMA(t, e[k], q0[k]); w[k] = RSUB(x[k], q[k]); }
     const float dd = dot3_rn(w, w);
-    if (dd < bd) { bd = dd; bt = s; for (int k = 0; k < 3; k++) { bx[k] = x[k]; bq[k] = q[k]; } }
+    if (dd < bd) {
+      bd = dd; bt = s; type = t > 0.f && t < 1.f ? HF_EDGE + i : HF_POINT;
+      for (int k = 0; k < 3; k++) { bx[k] = x[k]; bq[k] = q[k]; }
+    }
   }
   bd = sqrtf(bd);
   if (bd < dmin && RSUB(bd, r) < 0.f && bd > 0.f) {
     const float n[3] = {RSUB(bx[0], bq[0]) / bd, RSUB(bx[1], bq[1]) / bd, RSUB(bx[2], bq[2]) / bd};
-    emit(HF_POINT, RSUB(bd, r), n, bt, 10);
+    emit(type, RSUB(bd, r), n, bt, 10);
   }
 }
 
@@ -3018,6 +3028,15 @@ __device__ __forceinline__ void hf_con_of(const HfCand& c, const float* a, const
     o->pos[q] = RFMS(s, c.n[q], x); o->n[q] = c.n[q]; o->q[q] = RFMS(h, c.n[q], x);
   }
 }
+
+// the direction of the prism edge of an HF_EDGE contact (top vertices v)
+__device__ __forceinline__ void hf_edge(const float (*v)[3], HfCon* o) {
+  const int i = o->type - HF_EDGE, p = i % 3, q = (p + 1) % 3;
+  if (i < 0) return;
+  for (int k = 0; k < 3; k++) o->e1[k] = i < 6 ? RSUB(v[q][k], v[p][k]) : 0.f;
+  if (i >= 3) o->e1[2] = i < 6 ? 0.f : 1.f;
+}
+
 // a candidate's contact position (hfield frame): midway between its prism point and the geom's surface (hf_con_of's)
 __device__ __forceinline__ void hf_pos(const HfCand& c, const float* a, const float* d, float r, float* pos) {
   const float s = RFMA(0.5f, c.dist, r);
@@ -3029,6 +3048,18 @@ __device__ __forceinline__ void hf_world_point(const float* hh, const float* p, 
   hf_mv3(hh + 3, p, o);
 #pragma unroll
   for (int k = 0; k < 3; k++) o[k] = RADD(o[k], hh[k]);
+}
+
+// the heightfield's cells under the box lo .. hi (hfield frame): rows r0 .. r1 - 1, columns c0 + 1 .. c1 (hf_cell's rr,
+// cc); false where the box is outside the heightfield's
+__device__ __forceinline__ bool hf_subgrid(const float* hs, int nrow, int ncol, const float* lo, const float* hi, int* r0,
+                                           int* r1, int* c0, int* c1) {
+  if (lo[0] > hs[0] || hi[0] < -hs[0] || lo[1] > hs[1] || hi[1] < -hs[1] || lo[2] > hs[2] || hi[2] < -hs[3])
+    return false;
+  const float xs = 0.5f * float(ncol - 1) / hs[0], ys = 0.5f * float(nrow - 1) / hs[1];
+  *c0 = max(0, int(floorf((lo[0] + hs[0]) * xs))); *c1 = min(ncol - 1, int(ceilf((hi[0] + hs[0]) * xs)));
+  *r0 = max(0, int(floorf((lo[1] + hs[1]) * ys))); *r1 = min(nrow - 1, int(ceilf((hi[1] + hs[1]) * ys)));
+  return true;
 }
 
 // the native contacts of robot geom (type gt, size sz, pose gp / gq) and heightfield j: out[0..n-1] in MuJoCo's order
@@ -3043,11 +3074,8 @@ __device__ __noinline__ int hfield_native(int j, int gt, const float* sz, const 
   float a[3], d[3], lo[3], hi3[3];
   hf_core(hh, gt, sz, gp, gq, a, d, lo, hi3);
   *over = 0;
-  if (lo[0] > hs[0] || hi3[0] < -hs[0] || lo[1] > hs[1] || hi3[1] < -hs[1] || lo[2] > hs[2] || hi3[2] < -hs[3])
-    return 0;
-  const float xs = 0.5f * float(ncol - 1) / hs[0], ys = 0.5f * float(nrow - 1) / hs[1];
-  const int cmin = max(0, int(floorf((lo[0] + hs[0]) * xs))), cmax = min(ncol - 1, int(ceilf((hi3[0] + hs[0]) * xs)));
-  const int rmin = max(0, int(floorf((lo[1] + hs[1]) * ys))), rmax = min(nrow - 1, int(ceilf((hi3[1] + hs[1]) * ys)));
+  int rmin, rmax, cmin, cmax;
+  if (!hf_subgrid(hs, nrow, ncol, lo, hi3, &rmin, &rmax, &cmin, &cmax)) return 0;
   const float dx = 2.f * hs[0] / float(ncol - 1), dy = 2.f * hs[1] / float(nrow - 1);
   HfCand cand[HF_MAXCAND];
   HfEmitAll em{cand, 0, 0, 0u};
@@ -3163,8 +3191,173 @@ __device__ __noinline__ bool hfield_native_one(int j, int gt, const float* sz, c
   if (!em.found) return false;
   em.c.pid = pid;
   hf_con_of(em.c, a, d, sz[0], o);
+  hf_edge(v, o);
   return true;
 }
+
+#if TERRAIN_HF_ALL
+// ---- every prism's contact (TerrainConfig.mode = "mujoco"): MuJoCo's mjc_ConvexHField, one contact for each prism that
+// the geom penetrates, along the pair's minimum translation, which MuJoCo finds with GJK and EPA and hf_prism /
+// hf_prism_box in closed form. Unlike the native mode it keeps the contacts with a prism's own edges and side walls
+// inside the heightfield, and all of them (MuJoCo Warp keeps 4 per geom and turns the side walls' upright). Box contact
+// types: HF_FACE (a box corner q against a prism face), HF_BOX, HF_EDGE (against a box edge, q the closest point on the
+// box's)
+
+// hf_prism's nearest candidate
+struct HfEmitNearest {
+  bool found;
+  HfCand c;
+  __device__ __forceinline__ void operator()(int type, float dist, const float* n, float t, int) {
+    if (found && dist >= c.dist) return;
+    found = true;
+    c.dist = dist; c.t = t; c.type = type;
+    for (int k = 0; k < 3; k++) c.n[k] = n[k];
+  }
+};
+
+// a box geom's centre c and rotation R (row major) in the frame of heightfield hh
+__device__ __forceinline__ void hf_box_pose(const float* hh, const float* gp, const float* gq, float* c, float* R) {
+  const float dw[3] = {RSUB(gp[0], hh[0]), RSUB(gp[1], hh[1]), RSUB(gp[2], hh[2])};
+  float Rg[9];
+  quat2mat(gq, Rg);
+  hf_mtv3(hh + 3, dw, c);
+  for (int k = 0; k < 3; k++) {
+    const float a[3] = {Rg[k], Rg[3 + k], Rg[6 + k]};
+    float b[3];
+    hf_mtv3(hh + 3, a, b);
+    for (int q = 0; q < 3; q++) R[3 * q + k] = b[q];
+  }
+}
+
+// a box (centre c, rotation R, half sizes sz) against the prism of top vertices v[0..2] (counterclockwise from above) and
+// bottom zb, hfield frame: false where they are apart, else the contact of the minimum translation, the least overlap
+// over the separating axes (the faces of both and the products of their edges)
+__device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, const float* R, const float* sz, HfCon* o) {
+  const int ev[9][2] = HF_EV;
+  float P[6][3], A[3][3];  // the prism's vertices (0..2 top, 3..5 bottom) from the box's centre; the box's axes
+  for (int i = 0; i < 3; i++)
+    for (int k = 0; k < 3; k++) {
+      P[i][k] = RSUB(v[i][k], c[k]);
+      P[3 + i][k] = k == 2 ? RSUB(zb, c[2]) : P[i][k];
+      A[i][k] = R[3 * k + i];
+    }
+  float best = 3.4e38f, n[3] = {0.f, 0.f, 1.f};
+  int type = HF_FACE, ip = 0, ib = 0;  // the prism's vertex / edge, the box's axis of the best one
+  // the box's extent along u to either side of its centre
+  auto extent = [&](const float* u) {
+    float e = 0.f;
+    for (int i = 0; i < 3; i++) e = RFMA(fabsf(dot3_rn(u, A[i])), sz[i], e);
+    return e;
+  };
+  auto take = [&](float depth, const float* u, float sg, int ty, int p, int b) {
+    best = depth; type = ty; ip = p; ib = b;
+    for (int k = 0; k < 3; k++) n[k] = sg * u[k];
+  };
+  for (int f = 0; f < 5; f++) {  // the prism's faces: top, sides, bottom
+    float u[3] = {0.f, 0.f, -1.f};
+    if (f < 4) {
+      const float *p0 = P[f ? f - 1 : 0], *p1 = P[f ? f % 3 : 1];
+      const float e[3] = {RSUB(p1[0], p0[0]), RSUB(p1[1], p0[1]), RSUB(p1[2], p0[2])};
+      float w[3] = {0.f, 0.f, 1.f};  // a second direction in the face
+      if (!f)
+        for (int k = 0; k < 3; k++) w[k] = RSUB(P[2][k], p0[k]);
+      cross_rn(e, w, u);
+      const float il = rsqrtf(dot3_rn(u, u));
+      for (int k = 0; k < 3; k++) u[k] = RMUL(u[k], il);
+    }
+    const float depth = RADD(dot3_rn(u, P[f == 4 ? 3 : (f ? f - 1 : 0)]), extent(u));
+    if (!(depth > 0.f)) return false;
+    if (depth < best) take(depth, u, 1.f, HF_FACE, 0, 0);
+  }
+  for (int i = 0; i < 3; i++) {  // the box's faces
+    float hi = -3.4e38f, lo = 3.4e38f;
+    int ih = 0, il = 0;
+    for (int p = 0; p < 6; p++) {
+      const float x = dot3_rn(A[i], P[p]);
+      if (x > hi) { hi = x; ih = p; }
+      if (x < lo) { lo = x; il = p; }
+    }
+    const float dh = RADD(hi, sz[i]), dl = RSUB(sz[i], lo);
+    if (!(dh > 0.f && dl > 0.f)) return false;
+    if (dh < best) take(dh, A[i], 1.f, HF_BOX, ih, i);
+    if (dl < best) take(dl, A[i], -1.f, HF_BOX, il, i);
+  }
+  for (int j = 0; j < 9; j++) {  // edge pairs whose prism edge is the prism's extreme one along the axis
+    const float *p0 = P[ev[j][0]], *p1 = P[ev[j][1]];
+    const float e[3] = {RSUB(p1[0], p0[0]), RSUB(p1[1], p0[1]), RSUB(p1[2], p0[2])};
+    for (int i = 0; i < 3; i++) {
+      float u[3];
+      cross_rn(e, A[i], u);
+      const float l2 = dot3_rn(u, u);
+      if (l2 <= RMUL(1e-8f, dot3_rn(e, e))) continue;  // parallel: a face axis
+      const float il = rsqrtf(l2);
+      for (int k = 0; k < 3; k++) u[k] = RMUL(u[k], il);
+      float hi = -3.4e38f, lo = 3.4e38f;
+      for (int p = 0; p < 6; p++) { const float x = dot3_rn(u, P[p]); hi = fmaxf(hi, x); lo = fminf(lo, x); }
+      const float x = dot3_rn(u, p0), ex = extent(u), dh = RADD(hi, ex), dl = RSUB(ex, lo);
+      if (!(dh > 0.f && dl > 0.f)) return false;
+      // (support: float32 leaves the edge's two ends some 1e-7 apart along u; tie: a face wins one)
+      const float support = 1e-5f, tie = 1e-7f;
+      if (x >= hi - support && dh < best - tie) take(dh, u, 1.f, HF_EDGE + j, j, i);
+      if (x <= lo + support && dl < best - tie) take(dl, u, -1.f, HF_EDGE + j, j, i);
+    }
+  }
+  float q[3] = {0.f, 0.f, 0.f}, side = 0.5f;  // the contact's midpoint: q + side best n
+  if (type == HF_BOX) {
+    side = -0.5f;
+    for (int k = 0; k < 3; k++) q[k] = P[ip][k];
+  } else {  // the box's lowest corner along n, or its lowest edge along axis ib and the point closest to the prism's
+    for (int i = 0; i < 3; i++) {
+      if (type >= HF_EDGE && i == ib) continue;
+      const float s = dot3_rn(n, A[i]) > 0.f ? -sz[i] : sz[i];
+      for (int k = 0; k < 3; k++) q[k] = RFMA(s, A[i][k], q[k]);
+    }
+    if (type >= HF_EDGE) {
+      const float *p0 = P[ev[ip][0]], *p1 = P[ev[ip][1]];
+      float g[3], w[3];
+      for (int k = 0; k < 3; k++) { o->e1[k] = RSUB(p1[k], p0[k]); o->e2[k] = A[ib][k]; w[k] = RSUB(p0[k], q[k]); }
+      cross_rn(o->e1, n, g);
+      const float t = dot3_rn(w, g) / dot3_rn(o->e2, g);
+      for (int k = 0; k < 3; k++) q[k] = RFMA(t, o->e2[k], q[k]);
+    }
+  }
+  o->dist = -best; o->t = 0.f; o->type = type;
+  for (int k = 0; k < 3; k++) {
+    o->n[k] = n[k]; o->q[k] = RADD(q[k], c[k]);
+    o->pos[k] = RFMA(RMUL(side, best), n[k], o->q[k]);
+  }
+  return true;
+}
+
+// the contact of robot geom (type gt, size sz, pose gp / gq) with prism pid (HfCand.pid) of heightfield j, in the forward
+// and the adjoint's replay; false: none
+__device__ __noinline__ bool hf_prism_contact(int j, int gt, const float* sz, const float* gp, const float* gq,
+                                              unsigned pid, HfCon* o) {
+  const float* hh = g_ter.hfh + 16 * j;
+  const int* hi = g_ter.hfi + 4 * j;
+  const float* hs = hh + 12;
+  const int nrow = hi[0], ncol = hi[1], cell = (int)(pid >> 5), rr = cell / ncol, cc = cell - rr * ncol;
+  float k[4][3], v[3][3];
+  hf_cell(hs, g_ter.hfd + hi[2], ncol, 2.f * hs[0] / float(ncol - 1), 2.f * hs[1] / float(nrow - 1), rr, cc, k);
+  hf_tri(k, (int)((pid >> 4) & 1u), 0.f, v);
+  o->pid = pid;
+  if (gt == 3) {
+    float c[3], R[9];
+    hf_box_pose(hh, gp, gq, c, R);
+    return hf_prism_box(v, -hs[3], c, R, sz, o);
+  }
+  float a[3], d[3], lo[3], hi3[3];
+  hf_core(hh, gt, sz, gp, gq, a, d, lo, hi3);
+  HfEmitNearest em;
+  em.found = false;
+  hf_prism(v, -hs[3], a, d, sz[0], em);
+  if (!em.found) return false;
+  em.c.pid = pid;
+  hf_con_of(em.c, a, d, sz[0], o);
+  hf_edge(v, o);
+  return true;
+}
+#endif  // TERRAIN_HF_ALL
 #endif  // TERRAIN_HF_NATIVE
 
 // ---- height scan (torch_ffi.raycast): rays against the terrain, MuJoCo Warp's ray_box / ray_hfield (ray.py) ----
@@ -3367,6 +3560,49 @@ __global__ void k_terrain_rays(int n, const float* pnt, const float* vec, float 
   for (int q = 0; q < 3; q++) nrm[3 * i + q] = best >= 0.f ? bn[q] : 0.f;
 }
 
+#if TERRAIN_HF_NATIVE
+// con (the frame of heightfield hh) as a contact of pair; its prism candidate goes on the tape (taux), for the adjoint's
+// replay
+template <class S>
+__device__ __forceinline__ void add_hf_contact(S& s, int pair, int slot, const float* hh, const HfCon& con) {
+  float pos[3], nw[3], fr[9];
+  hf_world_point(hh, con.pos, pos);
+  hf_mv3(hh + 3, con.n, nw);
+  make_frame(nw, fr);
+  const int c = add_contact_aux(s, pair, slot, con.dist, pos, fr);
+  if (c >= 0) s.con_aux[c] = con.pid;
+}
+#endif
+
+#if TERRAIN_HF_ALL
+// robot geom g's contacts with the prisms of heightfield j (element nbox + j)
+template <class S>
+__device__ void hfield_prisms(S& s, int pair, int g, int j, int nbox) {
+  const float* hh = g_ter.hfh + 16 * j;
+  const int *hi = g_ter.hfi + 4 * j, gt = c_gtype[g];
+  const float* sz = c_gsize + 3 * g;
+  float lo[3], hi3[3], a[3], b[9];
+  if (gt == 3) {
+    hf_box_pose(hh, s.gx[g], s.gq[g], a, b);
+    for (int k = 0; k < 3; k++) {
+      const float e = fabsf(b[3 * k]) * sz[0] + fabsf(b[3 * k + 1]) * sz[1] + fabsf(b[3 * k + 2]) * sz[2];
+      lo[k] = a[k] - e; hi3[k] = a[k] + e;
+    }
+  } else {
+    hf_core(hh, gt, sz, s.gx[g], s.gq[g], a, b, lo, hi3);
+  }
+  int r0, r1, c0, c1, k = 0;
+  if (!hf_subgrid(hh + 12, hi[0], hi[1], lo, hi3, &r0, &r1, &c0, &c1)) return;
+  for (int rr = r0; rr < r1; rr++)
+    for (int cc = c0 + 1; cc <= c1; cc++)
+      for (int i = 0; i < 2; i++) {
+        HfCon con;
+        if (hf_prism_contact(j, gt, sz, s.gx[g], s.gq[g], (unsigned)((rr * hi[1] + cc) << 1 | i) << 4, &con))
+          add_hf_contact(s, pair, k++ | (nbox + j) << 8, hh, con);
+      }
+}
+#endif
+
 // robot geom g against terrain heightfield j (element nbox + j)
 template <class S>
 __device__ void terrain_hfield(S& s, int pair, int g, int j, int nbox) {
@@ -3374,19 +3610,15 @@ __device__ void terrain_hfield(S& s, int pair, int g, int j, int nbox) {
   float d[3] = {s.gx[g][0] - hh[0], s.gx[g][1] - hh[1], s.gx[g][2] - hh[2]}, pl[3];
   mtv3(hh + 3, d, pl);
   if (pl[2] - c_grbound[g] > hh[14]) return;  // above the heightfield's top
-#if TERRAIN_HF_NATIVE
+#if TERRAIN_HF_ALL
+  hfield_prisms(s, pair, g, j, nbox);
+  return;
+#elif TERRAIN_HF_NATIVE
   HfCon con[4];
   int over;
   const int nn = hfield_native(j, c_gtype[g], c_gsize + 3 * g, s.gx[g], s.gq[g], con, &over);
   if (over) atomicOr(&s.unsupported, 4);  // candidates dropped (counted as a contact overflow)
-  for (int k = 0; k < nn; k++) {
-    float pos[3], nw[3], fr[9];
-    hf_world_point(hh, con[k].pos, pos);
-    hf_mv3(hh + 3, con[k].n, nw);
-    make_frame(nw, fr);
-    const int c = add_contact_aux(s, pair, k | (nbox + j) << 8, con[k].dist, pos, fr);
-    if (c >= 0) s.con_aux[c] = con[k].pid;  // the tape's taux: the adjoint replays this prism candidate only
-  }
+  for (int k = 0; k < nn; k++) add_hf_contact(s, pair, k | (nbox + j) << 8, hh, con[k]);
   return;
 #endif
   const int gt = c_gtype[g], npts = gt == 2 ? TERRAIN_CAP_PTS : 1;
@@ -3659,7 +3891,7 @@ def terrain_source(src, terrain=None):
         return src
     dev = capbox_segs_source() + "\n" + TERRAIN_DEVICE.lstrip("\n") + "\n"
     src = apply_hooks(src, [(a, dev + a if b is None else b) for a, b in TERRAIN_HOOKS])
-    if terrain[0].mode == "native":
+    if terrain[0].prisms:
         src = apply_hooks(src, TERRAIN_NATIVE_HOOKS)
     return src
 

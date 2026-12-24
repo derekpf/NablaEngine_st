@@ -35,7 +35,7 @@ def check(m, terrain):
         if int(m.geom_type[g]) not in ok:
             raise ValueError(f"terrain geom {m.geom(g).name}: spheres, capsules and boxes collide with the terrain")
     if has_box_geoms(m, terrain) and cfg.mode == "native":
-        raise ValueError("box robot geoms against the terrain: the analytic heightfield mode only")
+        raise ValueError("box robot geoms against the terrain: the analytic and mujoco heightfield modes only")
 
 
 def has_box_geoms(m, terrain):
@@ -100,7 +100,8 @@ def defines(m, terrain):
     return (f"#define HAS_TERRAIN 1\n#define NTG {len(tg)}  // robot geoms that collide with the terrain\n"
             f"#define TERRAIN_FLOOR {int(cfg.floor)}  // keep the model's floor plane pairs\n"
             f"#define TERRAIN_CAP_PTS {int(cfg.cap_points)}  // heightfield samples per capsule\n"
-            f"#define TERRAIN_HF_NATIVE {int(cfg.mode == 'native')}  // heightfield contacts per prism\n"
+            f"#define TERRAIN_HF_NATIVE {int(cfg.prisms)}  // heightfield contacts per prism\n"
+            f"#define TERRAIN_HF_ALL {int(cfg.mode == 'mujoco')}  // every prism's contact (mjc_ConvexHField)\n"
             f"#define TERRAIN_NOBJ {int(cfg.objects)}  // per-world object slots (in com after the COM offset)\n"
             f"#define OBJ_E0 {T.OBJ_E0}  // the element index of object slot 0\n"
             "#ifndef TERRAIN_SORT\n#define TERRAIN_SORT 1  // contacts sorted by (pair, element, slot)\n#endif\n"
@@ -771,13 +772,13 @@ def step_source(src, terrain, m=None):
     src = _apply(src, [(a, dev + a if b is None else b) for a, b in STEP_HOOKS], "forward")
     if _cfg(terrain).object_velocity:
         src = _apply(src, OBJ_VEL_FORWARD, "forward (object velocity)")
-    if _cfg(terrain).mode == "native":
+    if _cfg(terrain).prisms:
         src = _apply(src, STEP_NATIVE_HOOKS, "forward (native)")
     if m is not None and step.has_defer(m):
         src = _apply(src, DEFER_ENGINE_HOOKS, "forward (Hand)")
     if m is not None and sorted_build(m):
         src = _apply(src, SORT_ELEM_HOOKS, "forward (sort_contacts)")
-        if _cfg(terrain).mode == "native":
+        if _cfg(terrain).prisms:
             src = _apply(src, SORT_AUX_HOOKS, "forward (sort_contacts, native)")
     return src
 
@@ -962,7 +963,7 @@ def adjoint_source(src, terrain):
     src = _apply(src, _adj_hooks(), "adjoint")
     if _cfg(terrain).object_velocity:
         src = _apply(src, OBJ_VEL_ADJOINT + OBJ_VEL_GRAD, "adjoint (object velocity)")
-    if _cfg(terrain).mode == "native":
+    if _cfg(terrain).prisms:
         src = _apply(src, ADJ_NATIVE_HOOKS, "adjoint (native)")
     return object_hooks(src, "adjoint", terrain)
 

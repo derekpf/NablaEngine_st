@@ -46,7 +46,7 @@ def kind(terrain):
     if terrain is None:
         return None
     cfg = terrain[0] if isinstance(terrain, tuple) else terrain
-    return cfg.mode
+    return "native" if cfg.prisms else "analytic"
 
 
 def _wide(m, terrain):

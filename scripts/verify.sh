@@ -103,7 +103,7 @@ else
   check gradient "$PY" scripts/gradient_check.py --corpora mf_s0,mf_s1 --out "$O/gradient.json"
   check ffi "$PY" scripts/jax_ffi_check.py --corpora mf_s0,mf_s1 --out "$O/ffi.json"
   check kinematics "$PY" scripts/kinematics_check.py --corpora mf_s0,mf_s1 --out "$O/kinematics.json"
-  for mode in analytic native; do
+  for mode in analytic native mujoco; do
     check "terrain_$mode" "$PY" scripts/terrain_check.py check --ref fixtures/mjlab/mjw317_terrain_feet.npz \
       --scene fixtures/mjlab/g1_terrain_feet.mjb --api jax --mode "$mode" --gate --out "$O/terrain_$mode.json"
   done

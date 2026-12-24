@@ -36,9 +36,9 @@ pairs ([engines.md](engines.md)). Materials, sand and moving object slots are fo
 
 | option | default | meaning |
 |---|---|---|
-| `geoms` | `"feet"` | `"feet"`: the geoms of the foot-floor pairs; `"body"`: every robot geom with a floor pair; or a list of geom names / ids, each with a floor pair. Spheres, capsules and boxes (boxes in the analytic mode only) |
+| `geoms` | `"feet"` | `"feet"`: the geoms of the foot-floor pairs; `"body"`: every robot geom with a floor pair; or a list of geom names / ids, each with a floor pair. Spheres, capsules and boxes (boxes not in the native mode) |
 | `floor` | `False` | keep the model's floor plane pairs as well |
-| `mode` | `"analytic"` | heightfield contacts: `"analytic"` or `"native"` |
+| `mode` | `"analytic"` | heightfield contacts: `"analytic"`, `"native"` or `"mujoco"` |
 | `cap_points` | `3` | heightfield sample points per capsule (analytic mode) |
 | `maxcon` | the model's | contact capacity per world; worlds beyond it are flagged and counted |
 | `objects` | `0` | per-world kinematic box slots, posed through `com` ([sensors.md](sensors.md)) |
@@ -72,11 +72,19 @@ by pair, terrain element and contact index, so results depend only on the contac
 - **Heightfields, `analytic`:** fixed sample points (a sphere's centre, `cap_points` points along a capsule) against
   the plane of the triangle below each point. A smooth approximation of MuJoCo's prism contacts.
 - **Heightfields, `native`:** MuJoCo's rule: two triangular prisms per cell, each measured exactly against the sphere
-  or capsule, at most 4 contacts kept per geom and heightfield. Contact points are differentiated as fixed to the geom.
+  or capsule, at most 4 contacts kept per geom and heightfield.
+- **Heightfields, `mujoco`:** every contact of MuJoCo's rule (`mjc_ConvexHField`): one for each prism that the geom
+  penetrates, along their minimum translation, also with the prisms' edges and side walls inside the heightfield. A box
+  foot on rough terrain has up to 14, so leave room in `maxcon`. Against MuJoCo 3.17 (float64), contacts agree within
+  1e-6 and the step's gradients within 6e-5. For boxes that is with exact contacts put into MuJoCo's step: its native
+  convex collision reports up to 3 mm too little depth for a box in a prism (`mjDSBL_NATIVECCD`'s libccd does not).
 
-MuJoCo Warp collides heightfields with its general convex collision, so both modes differ from it on heightfields by
-construction. Measured against MuJoCo Warp on stairs and box obstacles: qvel median relative error 8e-7 to 1.2e-6,
-contact counts equal in every world.
+The gradient follows a contact point along a prism's edge and along a capsule's axis; where the native mode ends a
+capsule's contact at a triangle's border it is differentiated as fixed to the capsule.
+
+MuJoCo Warp collides heightfields with its general convex collision, keeps 4 contacts per geom and turns those with side
+walls upright, so every mode differs from it on heightfields by construction. Measured against MuJoCo Warp on stairs and
+box obstacles: qvel median relative error 8e-7 to 1.2e-6, contact counts equal in every world.
 
 ## Height scan rays
 

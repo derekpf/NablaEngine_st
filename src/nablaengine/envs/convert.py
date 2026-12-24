@@ -291,6 +291,10 @@ def to_engine(xml, assets=None, keep=(), drop_types=(), cone="source", invweight
     from nablaengine.model.capability import filter_pairs
     assets = dict(assets or {})
     root = _name_all(_inline_includes(ET.fromstring(xml), assets))
+    for t in root.iter("text"):  # MjSpec.to_xml's CDATA, which ElementTree does not write back as CDATA
+        if t.text and t.text.strip():
+            t.set("data", t.text)
+            t.text = None
     named = ET.tostring(root, encoding="unicode")
     m0 = mujoco.MjModel.from_xml_string(named, assets)
     dis = int(m0.opt.disableflags)

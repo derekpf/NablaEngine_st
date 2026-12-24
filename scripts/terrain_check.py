@@ -669,7 +669,7 @@ def replay_inputs(ter, n, rotate, seed=0):
 
 def cmd_replay(a):
     """The native heightfield contacts' replay (step.py hfield_native_one, the adjoint's) against the forward's chosen
-    contacts (hfield_native), bitwise (every HfCon field and the world point and normal), on --n random spheres and
+    contacts (hfield_native), bitwise (every HfCon field but the replay's edge direction, and the world point and normal), on --n random spheres and
     capsules near the heightfields (replay_inputs) of --scene (a binary model with the terrain in its world body) or
     of REF (REF.terrain.npz or REF.mjb), in test kernels compiled with the native build's forward unit (fixture G1):
     build A as the library compiles it, build B with -fmad=false (another compilation unit and contraction setting);
@@ -731,13 +731,15 @@ def cmd_replay(a):
     mask = np.arange(4)[None, :] < nn[:, None]
     words = lambda x: x.view(np.uint32)
 
+    kind = np.minimum(words(fwd[..., 11]), 4)  # HfCon.type (HF_EDGE 4 + the edge's index)
+
     def mismatches(rep, ok):
         return int((mask & ((ok == 0) | (words(rep) != words(fwd)).any(-1))).sum())
 
     res = dict(terrain=str(a.scene or a.ref), arch=arch, n=n, rotate=not a.no_rotate, contacts=int(mask.sum()),
                geoms_with_contacts=int((nn > 0).sum()), candidates_dropped=int(((nout >> 8) > 0).sum()),
-               types={name: int(((words(fwd[..., 11]) == k) & mask).sum())
-                      for k, name in ((0, "face"), (1, "point"), (2, "deep"))},
+               types={name: int(((kind == k) & mask).sum())
+                      for k, name in ((0, "face"), (1, "point"), (2, "deep"), (4, "edge"))},
                replay_A_mismatch=mismatches(repA, okA), replay_B_mismatch=mismatches(repB, okB))
     res["pass"] = bool(res["contacts"] > 0 and res["replay_A_mismatch"] == 0 and res["replay_B_mismatch"] == 0)
     print(json.dumps(res, indent=1))

@@ -488,7 +488,7 @@ TERRAIN_BOX_GEOMS = (
   *dist = (q[2] - h) * n[2] - rad;
   float posl[3];
   for (int i = 0; i < 3; i++) posl[i] = q[i] - (rad + 0.5f * (*dist)) * n[i];""", 1),
-    ("""  float n[3], c[3] = {p2[0], p2[1], p2[2]}, axis[3] = {0.f, 0.f, 0.f}, w = 0.f, qp[3];
+    ("""  float n[3], c[3] = {p2[0], p2[1], p2[2]}, axis[3] = {0.f, 0.f, 0.f}, w = 0.f;
 """, """  if (gt == 3 && box) {  // a box against a terrain box: the CCD contact `k` and its VJP (model_hooks.TERRAIN_BOX_GEOMS)
     const float* b = ter_box(e);
     float R2[9], g12[12];
@@ -498,7 +498,7 @@ TERRAIN_BOX_GEOMS = (
       for (int t = 0; t < 6; t++) gb[6 + t] = g12[6 + t];
     return (-0.5f < fr[1] && fr[1] < 0.5f) ? 0 : ADJ_BR_FRAME_Z;
   }
-  float n[3], c[3] = {p2[0], p2[1], p2[2]}, axis[3] = {0.f, 0.f, 0.f}, w = 0.f, qp[3];
+  float n[3], c[3] = {p2[0], p2[1], p2[2]}, axis[3] = {0.f, 0.f, 0.f}, w = 0.f;
 """, 1),
     ("""    if (!terrain_hfield_point(e - nbox, gt, sz, p2, q2, k, dist, pos, n)) return -1;
 """, """    if (!terrain_hfield_point(e - nbox, gt, sz, p2, q2, k, dist, pos, n)) return -1;

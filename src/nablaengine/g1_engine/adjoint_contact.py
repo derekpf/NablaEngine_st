@@ -470,9 +470,84 @@ __device__ __forceinline__ void geom_to_body_vjp(const float* xg, const float* X
 
 
 TERRAIN_DEVICE = r"""
+#if TERRAIN_HF_NATIVE
+// Pose cotangents of a robot geom (force f on its centre, torque t about it) of its contact with a heightfield's prism,
+// with cot = (dbar, pbar, frbar), nb the normal's cotangent, everything in the world frame.
+
+// a prism edge (the point x1 along e1, fixed) against an edge or axis of the geom (through q along e2, moving; r = q -
+// the geom's centre) at distance nu = n . (q - x1), where n = +-(e1 x e2) / |.|: the contact's dist = nu - const, pos =
+// x1 + dist n / 2, and x1 slides by g . (dq - nu dn) / (g . e1), g = e2 x n
+__device__ __forceinline__ void hf_edges_vjp(const float* e1, const float* e2, const float* n, float nu, float dist,
+                                             const float* r, const float* nb, const float* cot, float* f, float* t) {
+  const float* pb = cot + 1;
+  float g[3], u[3], m[3], x[3], w[3];
+  cross(e2, n, g);
+  cross(e1, e2, u);
+  const float a = dot3(pb, e1) / dot3(g, e1), db = cot[0] + 0.5f * dot3(n, pb), l = dot3(u, n);  // l: +-|e1 x e2|
+  for (int k = 0; k < 3; k++) { f[k] = a * g[k] + db * n[k]; m[k] = nb[k] + 0.5f * dist * pb[k] - a * nu * g[k]; }
+  const float mn = dot3(m, n);
+  for (int k = 0; k < 3; k++) m[k] = (m[k] - mn * n[k]) / l;
+  cross(m, e1, x);
+  cross(e2, x, w);
+  cross(r, f, t);
+  for (int k = 0; k < 3; k++) t[k] += w[k];
+}
+
+// a sphere's or a capsule's core (r: the core point - the centre, axis: the capsule's, radius) nearest to a prism's
+// vertex or edge at q: the prism point follows the core point along its edge, and the core point of a capsule, unless at
+// its end, the prism point along the axis
+__device__ __forceinline__ void hf_core_vjp(const HfCon& con, const float* hh, int gt, float radius, const float* r,
+                                            const float* axis, const float* n, const float* nb, const float* cot,
+                                            float* f, float* t) {
+  const float nu = con.dist + radius;
+  const bool edge = con.type >= HF_EDGE, slides = gt == 2 && con.t > 0.f && con.t < 1.f;
+  float e1[3], qb[3] = {0.f, 0.f, 0.f};
+  if (edge) hf_mv3(hh + 3, con.e1, e1);
+  if (edge && slides) {
+    hf_edges_vjp(e1, axis, n, nu, con.dist, r, nb, cot, f, t);
+    return;
+  }
+  for (int k = 0; k < 3; k++) f[k] = 0.f;
+  sphere_core_vjp(n, nu, con.dist, 0.f, cot[0], cot + 1, nb, qb, f);
+  if (edge) {
+    const float a = dot3(e1, qb) / dot3(e1, e1);
+    for (int k = 0; k < 3; k++) f[k] += a * e1[k];
+  }
+  if (gt != 2) return;
+  const float a = slides ? dot3(axis, f) : 0.f;
+  float w[3], x[3];
+  for (int k = 0; k < 3; k++) { f[k] -= a * axis[k]; x[k] = -a * nu * n[k]; }
+  cross(r, f, t);
+  cross(axis, x, w);
+  for (int k = 0; k < 3; k++) t[k] += w[k];
+}
+#endif
+#if TERRAIN_HF_ALL
+// a box (centre p2)
+__device__ __forceinline__ void hf_box_vjp(const HfCon& con, const float* hh, const float* n, const float* nb,
+                                           const float* p2, const float* cot, float* f, float* t) {
+  const float *pb = cot + 1, pn = dot3(n, pb), db = cot[0] + 0.5f * pn;
+  float q[3], r[3], w[3];
+  hf_world_point(hh, con.q, q);
+  for (int k = 0; k < 3; k++) r[k] = q[k] - p2[k];
+  if (con.type == HF_FACE) {  // n fixed, q on the box: dist = n . q - const, pos = q - dist n / 2
+    for (int k = 0; k < 3; k++) f[k] = pb[k] + (cot[0] - 0.5f * pn) * n[k];
+    cross(r, f, t);
+  } else if (con.type == HF_BOX) {  // q fixed, n on the box: dist = n . (p2 - q) - const, pos = q + dist n / 2
+    for (int k = 0; k < 3; k++) { f[k] = db * n[k]; w[k] = nb[k] + 0.5f * con.dist * pb[k] - db * r[k]; }
+    cross(n, w, t);
+  } else {
+    float e1[3], e2[3];
+    hf_mv3(hh + 3, con.e1, e1);
+    hf_mv3(hh + 3, con.e2, e2);
+    hf_edges_vjp(e1, e2, n, con.dist, con.dist, r, nb, cot, f, t);
+  }
+}
+#endif
+
 // A terrain contact (virtual pair NPAIR + t: geom 1 the static terrain, geom 2 the robot geom of type gt, size sz, pose
-// p2 / q2) with tape slot k | element << 8 (aux: a native heightfield contact's candidate, the tape's taux): the replay (dist, pos, fr: the forward's bits, by the same __noinline__
-// geometry, step.TERRAIN_DEVICE) and, with cot = (dbar, pbar, frbar), gb[6..11] = the robot geom's pose cotangents
+// p2 / q2) with tape slot k | element << 8 (aux: a heightfield contact's prism, the tape's taux): the replay (dist, pos,
+// fr: the forward's bits, by the same __noinline__ geometry, step.TERRAIN_DEVICE) and, with cot = (dbar, pbar, frbar), gb[6..11] = the robot geom's pose cotangents
 // (gb[0..5] = 0). The contact's point on the robot geom is a material point c = p2 + w l axis: the sphere centre (w = 0),
 // a capsule_box candidate (w: its segment parameter) or a heightfield sample point (w fixed); w is held constant (exact
 // at the segment ends and for the distance at an interior minimum, by the envelope theorem; the candidate's sliding
@@ -488,8 +563,11 @@ __device__ __noinline__ int adj_terrain_geom(int slot, unsigned aux, int gt, con
   *nu = __int_as_float(0x7f800000);
   if (cot)
     for (int t = 0; t < 12; t++) gb[t] = 0.f;
-  float n[3], c[3] = {p2[0], p2[1], p2[2]}, axis[3] = {0.f, 0.f, 0.f}, w = 0.f, qp[3];
-  bool point_n = false;  // native heightfield HF_POINT: n = (c - qp) / |c - qp|
+  float n[3], c[3] = {p2[0], p2[1], p2[2]}, axis[3] = {0.f, 0.f, 0.f}, w = 0.f;
+#if TERRAIN_HF_NATIVE
+  HfCon con;
+  const float* hh = g_ter.hfh + 16 * (e - nbox);
+#endif
   if (gt == 2) zaxis_rn(q2, axis);
   if (box) {
     const float* b = ter_box(e);
@@ -504,18 +582,15 @@ __device__ __noinline__ int adj_terrain_geom(int slot, unsigned aux, int gt, con
 #if TERRAIN_HF_NATIVE
     // the native contact: its candidate (aux: the tape's taux, HfCand.pid) recomputed from its prism alone
     (void)k;
-    HfCon con[1];
-    if (!hfield_native_one(e - nbox, gt, sz, p2, q2, aux, con)) return -1;
-    const int k1 = 0;
-    const float* hh = g_ter.hfh + 16 * (e - nbox);
-    *dist = con[k1].dist;
-    hf_world_point(hh, con[k1].pos, pos);
-    hf_mv3(hh + 3, con[k1].n, n);
-    if (gt == 2) w = 2.f * con[k1].t - 1.f;
-    if (con[k1].type == HF_POINT) {  // normal from the fixed prism point q to the core point
-      hf_world_point(hh, con[k1].q, qp);
-      point_n = true;
-    }
+#if TERRAIN_HF_ALL
+    if (!hf_prism_contact(e - nbox, gt, sz, p2, q2, aux, &con)) return -1;
+#else
+    if (!hfield_native_one(e - nbox, gt, sz, p2, q2, aux, &con)) return -1;
+#endif
+    *dist = con.dist;
+    hf_world_point(hh, con.pos, pos);
+    hf_mv3(hh + 3, con.n, n);
+    if (gt == 2) w = 2.f * con.t - 1.f;
 #else
     if (!terrain_hfield_point(e - nbox, gt, sz, p2, q2, k, dist, pos, n)) return -1;
     if (gt == 2) w = TERRAIN_CAP_PTS > 1 ? -1.f + float(k) * 2.f / float(TERRAIN_CAP_PTS - 1) : 0.f;
@@ -525,6 +600,18 @@ __device__ __noinline__ int adj_terrain_geom(int slot, unsigned aux, int gt, con
   const int br = (-0.5f < n[1] && n[1] < 0.5f) ? 0 : ADJ_BR_FRAME_Z;
   if (!cot) return br;
   const float* pb = cot + 1;
+#if TERRAIN_HF_NATIVE
+  if (!box && (gt == 3 || con.type == HF_POINT || con.type >= HF_EDGE)) {
+    float nb[3];
+    make_frame_vjp(fr, cot + 4, nb);
+#if TERRAIN_HF_ALL
+    if (gt == 3) { hf_box_vjp(con, hh, n, nb, p2, cot, gb + 6, gb + 9); return br; }
+#endif
+    const float r[3] = {w * sz[1] * axis[0], w * sz[1] * axis[1], w * sz[1] * axis[2]};
+    hf_core_vjp(con, hh, gt, sz[0], r, axis, n, nb, cot, gb + 6, gb + 9);
+    return br;
+  }
+#endif
   float cb[3];  // the material point's cotangent (world)
   bool fixed_n = !box;
   if (box) {
@@ -549,13 +636,6 @@ __device__ __noinline__ int adj_terrain_geom(int slot, unsigned aux, int gt, con
         cbl[t] = u[t] * cot[0] + 0.5f * (2.f - P[t]) * pbl[t] + P[t] * kap * (ub[t] - u[t] * uu);
       mv3(R, cbl, cb);
     }
-  }
-  if (point_n) {  // the sphere core on (qp, c): nu = |c - qp| = dist + r
-    float nbar[3], qb[3] = {0.f, 0.f, 0.f};
-    make_frame_vjp(fr, cot + 4, nbar);
-    for (int t = 0; t < 3; t++) cb[t] = 0.f;
-    sphere_core_vjp(n, *dist + sz[0], *dist, 0.f, cot[0], pb, nbar, qb, cb);
-    fixed_n = false;
   }
   if (fixed_n) {  // dist = n . c - const, pos = c - n (r + dist / 2): cbar = pbar - n (n . pbar) / 2 + n dbar
     const float pn = dot3(n, pb);

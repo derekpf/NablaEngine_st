@@ -1082,8 +1082,8 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
                              "engines.prefer_forest or DK_ENGINE=forest)")
         ter = (terrain, _terrain.robot_terrain_geoms(m, foot_pairs, terrain.geoms))
         if terrain.mode == "native" and any(int(m.geom_type[g]) == mujoco.mjtGeom.mjGEOM_BOX for g, _, _ in ter[1]):
-            raise ValueError("box robot geoms against the terrain: the analytic heightfield mode only (TerrainConfig("
-                             "mode='analytic'); the native mode's prisms collide spheres and capsules)")
+            raise ValueError("box robot geoms against the terrain: TerrainConfig(mode='analytic') or mode='mujoco' "
+                             "(the native mode's prisms collide spheres and capsules)")
     consts, lays, sizes = (adjoint.engine_constants(m, foot_pairs, com_body, **({"terrain": ter} if ter else {}))
                            if E.forest else adjoint.engine_constants(m, foot_pairs, ter, com_body))
     load = host.loader(lays, sizes)

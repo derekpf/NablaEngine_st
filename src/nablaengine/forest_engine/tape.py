@@ -106,7 +106,7 @@ def kind(terrain):
     if terrain is None:
         return False
     cfg = terrain[0] if isinstance(terrain, tuple) else terrain
-    return "native" if cfg.mode == "native" else "analytic"
+    return "native" if cfg.prisms else "analytic"
 
 
 def layout(m, max_contacts=None, terrain=False, max_rows=None, motor=False):

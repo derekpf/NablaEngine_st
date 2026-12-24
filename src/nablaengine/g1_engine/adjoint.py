@@ -1612,7 +1612,7 @@ def cuda_source(m, max_contacts=None, terrain=None, params=None, max_rows=None, 
             ("  if (!cot) return br;\n  const float* pb = cot + 1;\n",
              "  if (!cot) return br;\n" + ADJ_CAPBOX_DUAL_TREE + "  const float* pb = cot + 1;\n")))
         adj = step.object_hooks(adj, step.OBJECT_ADJ_HOOKS, terrain)
-        if terrain[0].mode == "native":
+        if terrain[0].prisms:
             adj = step.apply_hooks(adj, ADJ_NATIVE_HOOKS)
     src = model_hooks.apply(condim4.apply(step.apply_hooks(
         source.header(m, maxd, 1) + step.EXTRA_HEADER + step.step_header(m, max_contacts, terrain, max_rows)
