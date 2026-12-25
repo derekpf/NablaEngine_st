@@ -25,7 +25,7 @@ width: that solimp's impedance at the separation minus the width, the pair's own
 """
 import re
 
-from nablaengine.forest_engine import adjoint, surrogate
+from nablaengine.forest_engine import adjoint, grad_clip, surrogate
 
 ROW_WORDS = 12  # a precontact contact's words: pair, impedance position, point, normal, first tangent, unused
 HEAD_WORDS = 4  # a record's words before them: the count, unused
@@ -58,7 +58,7 @@ FIELDS = r"""
   float flk[NV], lmk[NV], lmf[NV];  // the friction loss rows' slope, the limit rows' slope and -force, per dof
   float sgx[NGEOMC][3], sgq[NGEOMC][4];  // the collision geoms' poses for adj_soft_hessian
   alignas(16) float scb[CHOL_CB];  // SOFT_CHOL's scratch
-"""
+""" + grad_clip.FIELD
 
 DEVICE = r"""
 #if NB > 32
@@ -491,23 +491,35 @@ PSI = ("#if HAS_CONDIM4\n  float AWv[3], AWa[3], AWl[3];\n" + surrogate.PSI_CALL
 STOP_GRAD = ("  contact_pbar_motion(Wv, Wa, Wl, Ov, Oa, Ol, cot + 1);\n",
              "  contact_pbar_motion(Wv, Wa, Wl, Ov, Oa, Ol, cot + 1);\n"
              "  if (s.sf.stop_grad)  // (soft_adjoint: the point and the frame are constants)\n"
-             "    for (int t = 1; t < 13; t++) cot[t] = 0.f;\n")
+             "    for (int t = 1; t < 13; t++) cot[t] = 0.f;\n"
+             "  if (s.clip && !b1) clip_world(s, c, fr, cot);  // (grad_clip)\n")
 PRIMITIVE = ("  if (zone) {  // the primitive's VJP", "  if (active) {  // the primitive's VJP")
 
 CONTACT_LOOP = (
     ("  for (int c0 = 0; c0 < ncon; c0 += 32) {\n    const int c = c0 + lane, nb = min(32, ncon - c0);\n",
      "  const int ntot = ncon + uniform_int(s.npre, 8);  // (soft_adjoint: the precontact contacts after the tape's)\n"
+     "  if (s.clip) clip_begin(s, ntot, lane);\n"
      "  for (int c0 = 0; c0 < ntot; c0 += 32) {\n    const int c = c0 + lane, nb = min(32, ntot - c0);\n"),
     ("    if (use && (zone || dbg)) {  // a contact without a quadratic row adds nothing (MuJoCo Warp's "
      "_contact_any_active)\n",
      "    if (c >= ncon && c < ntot) {  // (soft_adjoint)\n"
      "      cb = adj_separated_contact(s, s.pre + SOFT_HEAD_WORDS + SOFT_ROW_WORDS * (c - ncon), cw);\n"
-     "    } else if (use) {  // (soft_adjoint: a contact without a quadratic row can have a slope)\n"))
+     "    } else if (use) {  // (soft_adjoint: a contact without a quadratic row can have a slope)\n"),
+    ("    const unsigned skip = __ballot_sync(0xffffffffu, on && !use)",
+     "    if (s.clip && c < ntot)  // (grad_clip)\n"
+     "      clip_store(s, c, c < ncon ? pair : (int)__float_as_uint(s.pre[SOFT_HEAD_WORDS + SOFT_ROW_WORDS * (c - ncon)]),\n"
+     "                 cb >= 0, c < ncon && !(cb & 255), cw);\n"
+     "    const unsigned skip = __ballot_sync(0xffffffffu, on && !use)"))
 _USED = re.compile(r"      if \(zone((?: && dr != ADJ_NO_REPLAY)?)\) cb = ")
 
 KERNEL_SIG = (surrogate.KERNEL_SIG[0], "                          const float* ctrl ADJ_SOFT_PARAM, Softening soft, "
-              "const float* pre) {\n")
-KERNEL_INIT = (surrogate.KERNEL_INIT[0], surrogate.KERNEL_INIT[0] + "  if (lane == 0) s.sf = soft;  // (soft_adjoint)\n")
+              "const float* pre, int only, float* clip) {\n")
+KERNEL_INIT = (surrogate.KERNEL_INIT[0], surrogate.KERNEL_INIT[0] + "  if (lane == 0) {  // (soft_adjoint)\n"
+               "    s.sf = soft;\n    s.clip = clip ? clip + (size_t)w * CLIP_WORDS : nullptr;\n  }\n")
+KERNEL_LOOP = ("  for (int k = nsub - 1; k >= 0; k--) {\n    const size_t r = (size_t)w * nsub + k;\n",
+               "  // (soft_adjoint: only the substep `only`, if >= 0)\n"
+               "  for (int k = only < 0 ? nsub - 1 : only; k >= max(only, 0); k--) {\n"
+               "    const size_t r = (size_t)w * nsub + k;\n")
 KERNEL_STEP = ("    adj_substep(s, tape + r * REC_WORDS, lane,",
                "    if (lane == 0) {  // (soft_adjoint: pre holds a table per tape record)\n"
                "      s.pre = pre ? pre + r * SOFT_TABLE_WORDS : nullptr;\n"
@@ -515,9 +527,10 @@ KERNEL_STEP = ("    adj_substep(s, tape + r * REC_WORDS, lane,",
                "    adj_substep(s, tape + r * REC_WORDS, lane,")
 # a variant unit's <unit>_adjoint (jax_ffi.VARIANT_UNIT)
 UNIT = (("int* info, const float* ctrl, float clamp_soft) {",
-         "int* info, const float* ctrl, float clamp_soft, const float* soft, int stop_grad, const float* pre) {\n"
+         "int* info, const float* ctrl, float clamp_soft, const float* soft, int stop_grad, const float* pre,\n"
+         "                           int only, float* clip) {\n"
          "  Softening sf = {soft[0], soft[1], soft[2], soft[3], {soft[4], soft[5], soft[6], soft[7], soft[8]}, stop_grad};"),
-        ("ADJ_SOFT_ARG(clamp_soft));", "ADJ_SOFT_ARG(clamp_soft), sf, pre);"))
+        ("ADJ_SOFT_ARG(clamp_soft));", "ADJ_SOFT_ARG(clamp_soft), sf, pre, only, clip);"))
 
 
 def _rep(src, a, b):
@@ -565,8 +578,8 @@ def check(m):
 
 def apply(unit, maxcon):
     """An adjoint variant's unit (jax_ffi.library_sources) with the softened rows; its <unit>_adjoint then also takes the
-    softnesses and the precontact solimp (9 floats), contact_stop_grad and the precontact tables of the tape's records
-    (table_words(maxcon) words each; null: none)."""
+    softnesses and the precontact solimp (9 floats), contact_stop_grad, the precontact tables of the tape's records
+    (table_words(maxcon) words each; null: none), the one substep to run (-1: all) and grad_clip's store (null: no clip)."""
     row0 = adjoint.contact_row_line(unit)
     limits = _function(unit, "void adj_limits(Adj& s, int lane")
     limit_row = _find(r"^(      const int r = [^\n]*nl \+[^\n]*)\n", limits, "adj_limits' limit row")
@@ -574,14 +587,15 @@ def apply(unit, maxcon):
     use = _find(r"^(    const bool use = [^;]*;[^\n]*)\n", contacts, "adj_contacts' selection")
     one = _function(unit, "float adj_contact_one(Adj& s, int c, int pair")
     floss = FLOSS[0] in unit
-    words = (f"#define SOFT_HEAD_WORDS {HEAD_WORDS}\n#define SOFT_ROW_WORDS {ROW_WORDS}\n"
+    words = (f"#define SOFT_MAXPRE {maxcon}\n#define SOFT_HEAD_WORDS {HEAD_WORDS}\n#define SOFT_ROW_WORDS {ROW_WORDS}\n"
              f"#define SOFT_TABLE_WORDS {table_words(maxcon)}\n")
     hessian = (HESSIAN.replace("@FLOSS@", FLOSS_HESSIAN if floss else "").replace("@LIMIT_ROW@", limit_row)
                .replace("@ROW0@", row0).replace("@USE@", use).replace("@REPLAY@", _replay(one)))
     end = surrogate.ADJ_STRUCT[0]
     edits = [(STRUCT_ANCHOR, STRUCT + STRUCT_ANCHOR), (end, end[:-len("};")] + FIELDS.lstrip("\n") + "};"),
-             (DEVICE_ANCHOR, words + DEVICE + DEVICE_ANCHOR), DECL, SOLVE, LIMIT, PSI, STOP_GRAD, PRIMITIVE,
-             (HESSIAN_ANCHOR, hessian + HESSIAN_ANCHOR), KERNEL_SIG, KERNEL_INIT, KERNEL_STEP, *UNIT]
+             (DEVICE_ANCHOR, words + grad_clip.DEVICE + DEVICE + DEVICE_ANCHOR), DECL, SOLVE, LIMIT, PSI,
+             STOP_GRAD, PRIMITIVE, (HESSIAN_ANCHOR, hessian + HESSIAN_ANCHOR), KERNEL_SIG, KERNEL_INIT, KERNEL_LOOP,
+             KERNEL_STEP, *UNIT]
     if floss:
         edits.append(FLOSS)
     new = contacts
@@ -596,4 +610,4 @@ def apply(unit, maxcon):
     if maxcon:  # the precontact solimp's power is its own, not the one all the model's rows share
         unit = re.sub(r"^#define SOLIMP_POW2 1", "#define SOLIMP_POW2 0", unit, flags=re.M)
         unit = re.sub(r"^#define ADJ_SOLIMP_POWER [^\n]*\n", "", unit, flags=re.M)
-    return unit
+    return unit + grad_clip.KERNELS

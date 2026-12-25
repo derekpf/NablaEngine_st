@@ -6,8 +6,12 @@ Reference: the residual r(x, a) = M a - qfrc_smooth - J' f(J a - aref) with the 
 at the state x and MuJoCo C's hard solution a*. The softened step takes a(x) = a* - (dr/da)^-1 (r(x, a*) - r(x0, a*));
 its gradient is a central difference. The contacts are those of the model with its margins widened by the precontact
 width; their points and frames are constants (contact_stop_grad) and their distances move with the bodies.
+contact_grad_clip_wrt_med: the geoms' cotangents from the distances' derivatives, scaled per geom; and, with moving
+contact points and frames (clip_exact; also on BOXES, contacts between bodies and with the world's box and capsule),
+from MuJoCo C's step with the geom moved on its body.
 Prints each option set's relative gradient error per world (qpos in tangent coordinates, qvel, ctrl) and how far the
-options move the gradient; exit status 1 if a median exceeds 1e-3 or the worst world 1e-2.
+options move the gradient; exit status 1 if a median exceeds 1e-3 or the worst world 1e-2, or if the clipped gradient of
+several substeps is not that of the substeps one by one.
 
   python scripts/forest/soft_adjoint_check.py [--worlds 16]
 """
@@ -50,11 +54,31 @@ SCENE = """
   <actuator><motor joint="shoulder"/><motor joint="elbow"/></actuator>
 </mujoco>
 """
+BOXES = """
+<mujoco>
+  <option timestep="0.004" iterations="100" tolerance="1e-14"/>
+  <default><geom contype="0" conaffinity="0" mass="0.3"/></default>
+  <worldbody>
+    <geom name="floor" type="plane" size="0 0 1" pos="0 0 0.05"/>
+    <geom name="table" type="box" size="0.3 0.3 0.05"/>
+    <geom name="rail" type="capsule" size="0.03 0.2" pos="0 0.0795 0.1" euler="0 90 0"/>
+    <body name="box" pos="0 0 0.111"><freejoint/><geom name="box" type="box" size="0.05 0.05 0.06"/></body>
+    <body name="ball" pos="0.09 0 0.1"><freejoint/><geom name="ball" type="sphere" size="0.05"/></body>
+    <body name="rod" pos="0 -0.08 0.08"><freejoint/>
+      <geom name="rod" type="capsule" size="0.03 0.04" euler="0 90 0"/></body>
+  </worldbody>
+  <contact>
+    <pair geom1="ball" geom2="box"/><pair geom1="ball" geom2="table"/><pair geom1="rail" geom2="box"/>
+    <pair geom1="rod" geom2="box"/><pair geom1="rod" geom2="table"/><pair geom1="floor" geom2="box"/>
+  </contact>
+</mujoco>
+"""
 SMOOTH = dict(stickslip=0.1, liftoff=0.3, limit=0.5, frictionloss=0.5)
 PRECONTACT = dict(precontact_solimp=(0.1, 0.6, 0.1, 0.3, 3.0))
 OPTIONS = {"stop_grad": {}, "stickslip": dict(stickslip=0.1), "liftoff": dict(liftoff=0.3), "limit": dict(limit=0.5),
            "frictionloss": dict(frictionloss=0.5), "smoothing": SMOOTH, "precontact": PRECONTACT,
-           "all": {**SMOOTH, **PRECONTACT}}
+           "all": {**SMOOTH, **PRECONTACT}, "clip": dict(contact_grad_clip_wrt_med=0.5),
+           "all_clip": {**SMOOTH, **PRECONTACT, "contact_grad_clip_wrt_med": 0.5}}
 
 
 def soft_relu(x):
@@ -92,7 +116,9 @@ class Reference:
         self.contacts = [(c.dist, c.pos.copy(), c.frame.reshape(3, 3).copy(), c.dim, c.friction.copy(),
                           [int(m.geom_bodyid[g]) for g in c.geom], c.solref.copy(), c.solimp.copy())
                          for c in dw.contact]
-        self.J0 = [self.contact_jac(c) for c in self.contacts]
+        self.geoms = [c.geom.copy() for c in dw.contact]
+        self.shift = np.zeros(len(self.contacts))  # of the contacts' distances
+        self.scale_geoms(np.ones(m.ngeom))
         self.ell = self.rows(np.zeros(m.nv), v)[1]
         self.a0 = self.residual(np.zeros(m.nv), v, u, self.a)
         H = np.zeros((m.nv, m.nv))
@@ -108,6 +134,30 @@ class Reference:
         for k in (0, 1):
             mujoco.mj_jac(self.m, self.d, P[k], R[k], c[1], c[5][k])
         return np.vstack([c[2] @ (P[1] - P[0]), c[2][:1] @ (R[1] - R[0])])
+
+    def scale_geoms(self, scale):
+        """The distances' Jacobians with each geom's motion scaled (the clip)."""
+        self.J0 = []
+        for c, geoms in zip(self.contacts, self.geoms):
+            P = np.zeros((2, 3, self.m.nv))
+            for k in (0, 1):
+                mujoco.mj_jac(self.m, self.d, P[k], None, c[1], c[5][k])
+            self.J0.append(c[2][0] @ (scale[geoms[1]] * P[1] - scale[geoms[0]] * P[0]))
+
+    def geom_norms(self, wq, wv):
+        """The norm of each geom's pose cotangent: its contacts' distance cotangents as wrenches about its centre."""
+        W, x0 = np.zeros((self.m.ngeom, 6)), (np.zeros(self.m.nv), self.v, self.u)
+        for i, (c, geoms) in enumerate(zip(self.contacts, self.geoms)):
+            L = []
+            for self.shift[i] in (1e-7, -1e-7):
+                q1, v1 = self.step(*x0)
+                L.append(wq @ q1 + wv @ v1)
+            self.shift[i] = 0.0
+            self.set(*x0)
+            for g, s in zip(geoms, (-1, 1)):
+                f = s * (L[0] - L[1]) / 2e-7 * c[2][0]
+                W[g] += np.concatenate([f, 2 * np.cross(c[1] - self.d.geom_xpos[g], f)])
+        return np.linalg.norm(W, axis=1)
 
     def rows(self, dq, v):
         """Row groups at self.d's state: (kind, J, D, aref, edge), their band scales."""
@@ -126,9 +176,9 @@ class Reference:
                 D = imp / ((1 - imp) * m.dof_invweight0[i])
                 groups.append(("limit", sg * np.eye(m.nv)[i : i + 1], D, np.array([-b * sg * v[i] - k * imp * pos]), 0))
                 ell.append(k * imp * m.jnt_solimp[j][2])
-        for c, J0 in zip(self.contacts, self.J0):
+        for c, J0, shift in zip(self.contacts, self.J0, self.shift):
             dist0, _, _, dim, fric, bodies, solref, solimp = c
-            pos, F = dist0 + J0[0] @ dq, self.contact_jac(c)
+            pos, F = dist0 + J0 @ dq + shift, self.contact_jac(c)
             k, b, imp = impedance(solref, solimp, min(pos, 0.0), h)
             width, stiff = solimp[2], k * imp * pos
             if dist0 >= 0:
@@ -220,6 +270,20 @@ def states(m, n):
     return q, rng.normal(0, 0.05, (n, m.nv)), rng.normal(0, 0.3, (n, m.nu))
 
 
+def box_states(m, n):
+    """BOXES pushed together for a few steps."""
+    rng, d = np.random.default_rng(0), mujoco.MjData(m)
+    q, v = np.zeros((n, m.nq)), np.zeros((n, m.nv))
+    for w in range(n):
+        mujoco.mj_resetData(m, d)
+        d.qvel[:] = rng.normal(0, 0.05, m.nv)
+        for _ in range(20):
+            d.qfrc_applied[:] = [0, 1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+            mujoco.mj_step(m, d)
+        q[w], v[w] = d.qpos, d.qvel + rng.normal(0, 0.02, m.nv)
+    return q, v, np.zeros((n, 0))
+
+
 def tangent(m, q, g):
     """The gradient in qpos as one in the tangent coordinates of mj_integratePos."""
     out = np.zeros(m.nv)
@@ -229,6 +293,61 @@ def tangent(m, q, g):
         mujoco.mj_integratePos(m, lo, -e, 1.0)
         out[i] = g @ (hi - lo) / 2e-6
     return out
+
+
+def clip_scales(norms, k):
+    """Each geom's scale (worlds, geoms): at most k times the lower median of the nonzero norms."""
+    some = np.sort(norms[norms > 0])
+    top = k * some[(len(some) + 1) // 2 - 1]
+    return np.minimum(1.0, top / np.where(norms > 0, norms, top))
+
+
+def clip_exact(m, q, v, u, wq, wv, k):
+    """The hard step's gradient by qpos (tangent), clipped, by central differences of MuJoCo C: a geom's cotangent is the
+    derivative by its pose on its body."""
+    m = m.__copy__()
+    m.opt.tolerance, m.opt.iterations, d, e = 0, 200, mujoco.MjData(m), 1e-6
+    m.geom_sameframe[:] = 0  # (geom_pos and geom_quat are used)
+
+    def loss(w, dq):
+        mujoco.mj_resetData(m, d)
+        d.qpos[:], d.qvel[:], d.ctrl[:] = q[w], v[w], u[w]
+        mujoco.mj_integratePos(m, d.qpos, dq, 1.0)
+        mujoco.mj_step(m, d)
+        return wq @ d.qpos + wv @ d.qvel
+
+    W, J, G, z = np.zeros((len(q), m.ngeom, 6)), np.zeros((len(q), m.ngeom, 6, m.nv)), [], np.zeros(m.nv)
+    for w in range(len(q)):
+        G.append([(loss(w, e * x) - loss(w, -e * x)) / (2 * e) for x in np.eye(m.nv)])
+        d.qpos[:] = q[w]
+        mujoco.mj_forward(m, d)
+        R = d.xmat[m.geom_bodyid].reshape(-1, 3, 3).copy()
+        for g in range(m.ngeom):
+            mujoco.mj_jacGeom(m, d, J[w, g, :3], J[w, g, 3:], g)
+        for g in range(m.ngeom):
+            pos, quat = m.geom_pos[g].copy(), m.geom_quat[g].copy()
+            for i in range(6):
+                axis, L = R[g].T[:, i % 3], []
+                for s in (e, -e):
+                    if i < 3:
+                        m.geom_pos[g] = pos + s * axis
+                    else:
+                        turn = np.zeros(4)
+                        mujoco.mju_axisAngle2Quat(turn, axis, s)
+                        mujoco.mju_mulQuat(m.geom_quat[g], turn, quat)
+                    L.append(loss(w, z))
+                    m.geom_pos[g], m.geom_quat[g] = pos, quat
+                W[w, g, i] = (L[0] - L[1]) / (2 * e)
+    W[np.abs(W).max(axis=2) < 1e-7] = 0.0  # (no contact: the differences' rounding)
+    scale = clip_scales(np.linalg.norm(W * [1, 1, 1, 2, 2, 2], axis=2), k)
+    return np.array(G) - np.einsum("wg,wgi,wgij->wj", 1 - scale, W, J)
+
+
+def report(name, m, q, g, ref):
+    """Prints the errors of the qpos gradients g against ref (tangent); whether they are too large."""
+    err = [np.linalg.norm(tangent(m, a, np.asarray(b, float)) - c) / np.linalg.norm(c) for a, b, c in zip(q, g, ref)]
+    print(f"{name:13s} error median {np.median(err):.1e} max {max(err):.1e}")
+    return np.median(err) > 1e-3 or max(err) > 1e-2
 
 
 def main():
@@ -246,20 +365,48 @@ def main():
     tape = jax_ffi.forward(f(q), f(v), f(0 * v), f(u), one, com, iterations=50, substeps=1, tape=True)[4]
     rng = np.random.default_rng(1)
     wq, wv = rng.normal(size=m.nq), rng.normal(size=m.nv)
+    gq, gv = f(np.tile(wq, (n, 1))), f(np.tile(wv, (n, 1)))
     adjoints = {w: soft_adjoint.SoftAdjoint(m, precontact_width=w) for w in (0.0, PRECONTACT["precontact_solimp"][2])}
     failed, hard = False, None
     for name, opt in OPTIONS.items():
         adj = adjoints[opt.get("precontact_solimp", (0, 0, 0.0))[2]]
-        g = adj.backward(tape, one, com, f(np.tile(wq, (n, 1))), f(np.tile(wv, (n, 1))), substeps=1,
-                         contact_stop_grad=True, **opt)
+        g = adj.backward(tape, one, com, gq, gv, substeps=1, contact_stop_grad=True, **opt)
         got = [np.concatenate([tangent(m, q[w], np.asarray(g[0][w], float)), g[1][w], g[2][w]]) for w in range(n)]
-        ref = [np.concatenate(Reference(m, q[w], v[w], u[w], opt).gradient(wq, wv)) for w in range(n)]
+        refs = [Reference(m, q[w], v[w], u[w], opt) for w in range(n)]
+        if "contact_grad_clip_wrt_med" in opt:
+            norms = np.array([x.geom_norms(wq, wv) for x in refs])
+            for x, scale in zip(refs, clip_scales(norms, opt["contact_grad_clip_wrt_med"])):
+                x.scale_geoms(scale)
+        ref = [np.concatenate(x.gradient(wq, wv)) for x in refs]
         hard = hard or ref
         err = [np.linalg.norm(a - b) / np.linalg.norm(b) for a, b in zip(got, ref)]
         moved = [np.linalg.norm(a - b) / np.linalg.norm(b) for a, b in zip(ref, hard)]
         failed |= np.median(err) > 1e-3 or max(err) > 1e-2
         print(f"{name:13s} error median {np.median(err):.1e} max {max(err):.1e}   change from the hard rows "
               f"median {np.median(moved):.1e} max {max(moved):.1e}")
+    k = 0.5
+    g = adjoints[0.0].backward(tape, one, com, gq, gv, substeps=1, contact_grad_clip_wrt_med=k)[0]
+    failed |= report("clip_exact", m, q, g, clip_exact(m, q, v, u, wq, wv, k))
+    S, opt, adj = 4, OPTIONS["all_clip"], adjoints[PRECONTACT["precontact_solimp"][2]]
+    tape = jax_ffi.forward(f(q), f(v), f(0 * v), f(u), one, com, iterations=50, substeps=S, tape=True)[4]
+    whole, parts, gu = adj.backward(tape, one, com, gq, gv, substeps=S, **opt), (gq, gv), 0.0
+    for record in jnp.split(tape, S, axis=1)[::-1]:
+        *parts, du, _ = adj.backward(record, one, com, *parts, substeps=1, **opt)
+        gu = gu + du
+    err = max(float(abs(a - b).max() / abs(b).max()) for a, b in zip(whole, (*parts, gu)))
+    failed |= err > 1e-5
+    print(f"{S} substeps    difference from one by one {err:.1e}")
+    m = mujoco.MjModel.from_xml_string(BOXES)
+    engines.prefer_forest(m)
+    q, v, u = box_states(m, n)
+    jax_ffi.init(model=m, foot_pairs=[])
+    com = jnp.zeros((n, jax_ffi._com_words()), jnp.float32)
+    tape = jax_ffi.forward(f(q), f(v), f(0 * v), f(u), one, com, iterations=50, substeps=1, tape=True)[4]
+    wq, wv = rng.normal(size=m.nq), rng.normal(size=m.nv)
+    gq, gv, adj = f(np.tile(wq, (n, 1))), f(np.tile(wv, (n, 1))), soft_adjoint.SoftAdjoint(m)
+    for k in (1e9, 0.5):
+        g = adj.backward(tape, one, com, gq, gv, substeps=1, contact_grad_clip_wrt_med=k)[0]
+        failed |= report(f"boxes k={k:g}", m, q, g, clip_exact(m, q, v, u, wq, wv, k))
     return int(failed)
 
 

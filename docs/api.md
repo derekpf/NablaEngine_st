@@ -180,10 +180,12 @@ no second solve. `backward` returns what `jax_ffi.backward` returns.
 | `stickslip`, `liftoff`, `limit`, `frictionloss` | 0.0 | MJX's constraint cost smoothing (`opt.*_softness`): the band over which stick/slip, contact liftoff, joint limits and dof friction loss switch; 0 is the hard row |
 | `precontact_solimp` | None | impedance of the rows of contacts still separated by less than its width, which is the build's `precontact_width` |
 | `contact_stop_grad` | False | hold contact points and frames constant (the distance keeps its gradient) |
+| `contact_grad_clip_wrt_med` | 0.0 | MuJoCo Warp's clip: in each substep, a geom's pose cotangent from its contacts is scaled down to at most this times the median norm over the geoms of all worlds of the call; 0 is no clip |
 
 `max_geom_pairs` and `max_contact_points` cull the contacts that take precontact rows as MJX does; these contacts' points
 and frames are always constant. Limits: pyramidal cones; up to 64 dofs and bodies; not with foot pairs, actuator models,
-noslip, or tendon limits and friction loss; no precontact rows on a terrain build. Check:
+noslip, or tendon limits and friction loss; no precontact rows on a terrain build. The clip runs the substeps one launch
+at a time, as its median needs every world's. Check:
 `scripts/forest/soft_adjoint_check.py`.
 
 ## Kinematics outputs

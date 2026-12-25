@@ -152,8 +152,8 @@ Backward-only relaxations for contact-rich scenes: `init(contact_surrogate=True)
 
 ### Softened adjoint (experimental)
 
-MJX's constraint cost smoothing and precontact rows in the gradient only: `nablaengine.soft_adjoint`, a library next to
-`jax_ffi`'s. See [api.md](api.md).
+MJX's constraint cost smoothing and precontact rows and MuJoCo Warp's clip of the contact geometry's gradient, in the
+gradient only: `nablaengine.soft_adjoint`, a library next to `jax_ffi`'s. See [api.md](api.md).
 
 ## Large models (experimental)
 
