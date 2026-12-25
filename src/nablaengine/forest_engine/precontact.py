@@ -88,39 +88,20 @@ __device__ int pre_candidates(PreS& s, int lane) {
   return n;
 }
 
-__global__ void __launch_bounds__(32) k_precontact(int nw, int nsub, const float* tape, const float* com,
-                                                   const float* soft, float* table) {
-  __shared__ __align__(16) PreS s;
-  const int lane = threadIdx.x, r = blockIdx.x;
-  if (r >= nw * nsub) return;
-  if (lane == 0) { s.ncon = s.unsupported = 0; s.min_nu_bits = 0x7f800000; s.fric = 1.f; }
-  if (lane == 0) s_width = fmaxf(soft[(size_t)(r / nsub) * PRE_PARAMS + PRE_WIDTH], 0.f);
-  dst_fk(s, tape + (size_t)r * REC_WORDS + OFF_QPOS, com, r / nsub, lane);
-  for (int g = lane; g < NGEOMC; g += 32) {  // geom_poses (step.py)
-    const int b = c_gbody[g];
-#if NFIX
-    if (c_fixg[g] >= 0) { geom_pose(g, s.fixq[c_fixg[g]], s.fixx[c_fixg[g]], s.gx[g], s.gq[g]); continue; }
-#endif
-    geom_pose(g, s.Q[b], s.X[b], s.gx[g], s.gq[g]);
-  }
-  __syncwarp();
-  const int ncand = pre_candidates(s, lane);
-  __syncwarp();
-  for (int i = lane; i < ncand; i += 32)
-    if (!PFROZEN(s.cand[i])) collide_pair(s, s.cand[i]);
-  __syncwarp();
+// the table t of the contacts found: the separated ones of the PRE_POINTS closest of each condim, by (pair, slot),
+// which does not depend on the order the lanes found them in
+__device__ __forceinline__ void pre_table(PreS& s, float width, float* t, int lane) {
   const int n = uniform_int(min(s.ncon, PRE_MAXCON), 10);
-  for (int c = lane; c < n; c += 32) {  // the separated ones of the PRE_POINTS closest contacts of the condim
+  for (int c = lane; c < n; c += 32) {
     const int dim = PDIM(s.key[c] >> 5);
     int rank = 0;
     for (int o = 0; o < n; o++)
       rank += PDIM(s.key[o] >> 5) == dim && (s.pos[o] < s.pos[c] || (s.pos[o] == s.pos[c] && s.key[o] < s.key[c]));
-    s.kept[c] = rank < PRE_POINTS && s.pos[c] >= -s_width;
+    s.kept[c] = rank < PRE_POINTS && s.pos[c] >= -width;
   }
   __syncwarp();
-  float* t = table + (size_t)r * PRE_TABLE_WORDS;
   int nk = 0;
-  for (int c = lane; c < n; c += 32) {  // by (pair, slot): independent of the order the lanes found them in
+  for (int c = lane; c < n; c += 32) {
     if (!s.kept[c]) continue;
     int at = 0;
     for (int o = 0; o < n; o++) at += s.kept[o] && s.key[o] < s.key[c];
@@ -132,6 +113,42 @@ __global__ void __launch_bounds__(32) k_precontact(int nw, int nsub, const float
   }
   nk = (int)warp_sum((float)nk);
   if (lane == 0) t[0] = __uint_as_float((unsigned)nk);
+}
+
+// a warp takes PRE_PACK (1 or 2) records, whose candidate pairs share its lanes: a pair can be a long search
+__global__ void __launch_bounds__(32) k_precontact(int nw, int nsub, const float* tape, const float* com,
+                                                   const float* soft, float* table) {
+  __shared__ __align__(16) PreS sh[PRE_PACK];
+  const int lane = threadIdx.x, r0 = blockIdx.x * PRE_PACK, nr = min(PRE_PACK, nw * nsub - r0);
+  float width[PRE_PACK];
+  int first = 0, total = 0;  // the candidates of the first record, of all
+#pragma unroll 1
+  for (int q = 0; q < nr; q++) {
+    PreS& s = sh[q];
+    const int r = r0 + q, w = r / nsub;
+    if (lane == 0) { s.ncon = s.unsupported = 0; s.min_nu_bits = 0x7f800000; s.fric = 1.f; }
+    s_width[lane] = width[q] = fmaxf(soft[(size_t)w * PRE_PARAMS + PRE_WIDTH], 0.f);
+    dst_fk(s, tape + (size_t)r * REC_WORDS + OFF_QPOS, com, w, lane);
+    for (int g = lane; g < NGEOMC; g += 32) {  // geom_poses (step.py)
+      const int b = c_gbody[g];
+#if NFIX
+      if (c_fixg[g] >= 0) { geom_pose(g, s.fixq[c_fixg[g]], s.fixx[c_fixg[g]], s.gx[g], s.gq[g]); continue; }
+#endif
+      geom_pose(g, s.Q[b], s.X[b], s.gx[g], s.gq[g]);
+    }
+    __syncwarp();
+    total += pre_candidates(s, lane);
+    if (q == 0) first = total;
+    __syncwarp();
+  }
+  for (int i = lane; i < total; i += 32) {
+    const int q = PRE_PACK > 1 && i >= first, pair = sh[q].cand[q ? i - first : i];
+    if (PRE_PACK > 1) s_width[lane] = width[q];
+    if (!PFROZEN(pair)) collide_pair(sh[q], pair);
+  }
+  __syncwarp();
+#pragma unroll 1
+  for (int q = 0; q < nr; q++) pre_table(sh[q], width[q], table + (size_t)(r0 + q) * PRE_TABLE_WORDS, lane);
 }
 """
 
@@ -150,17 +167,18 @@ def widened(m):
 
 
 def run_time_width(src):
-    """The engine text of a widened model with every pair's margin widened by the world's precontact width, s_width."""
+    """The engine text of a widened model with every pair's margin widened by the width of the lane's world."""
     decl = "#define PMARGIN(pr) (c_pmarg[pr])\n"
     if src.count(decl) != 1:
         raise RuntimeError("forest_engine.precontact: the margins' declaration")
-    src = src.replace(decl, "__shared__ float s_width;  // (forest_engine.precontact: k_precontact's world's width)\n"
-                            "#define PMARGIN(pr) (c_pmarg[pr] + s_width)\n")
+    src = src.replace(decl, "__shared__ float s_width[32];  // (forest_engine.precontact: each lane's width)\n"
+                            "#define PRE_LANE_WIDTH s_width[threadIdx.x]\n"
+                            "#define PMARGIN(pr) (c_pmarg[pr] + PRE_LANE_WIDTH)\n")
     convex = "return c_cvmk[lo] == key ? c_cvmv[lo] : 0.f;"  # (forest_engine.margin_convex.decl)
     if "c_cvmv" in src and src.count(convex) != 1:
         raise RuntimeError("forest_engine.precontact: the convex pairs' margins")
-    src = src.replace(convex, "return c_cvmk[lo] == key ? c_cvmv[lo] + s_width : 0.f;")
-    return re.sub(r"^#define CVM_PMESH_MAX (\S+)$", r"#define CVM_PMESH_MAX (\1 + s_width)", src, flags=re.M)
+    src = src.replace(convex, "return c_cvmk[lo] == key ? c_cvmv[lo] + PRE_LANE_WIDTH : 0.f;")
+    return re.sub(r"^#define CVM_PMESH_MAX (\S+)$", r"#define CVM_PMESH_MAX (\1 + PRE_LANE_WIDTH)", src, flags=re.M)
 
 
 def groups(m, max_geom_pairs=None):
@@ -210,6 +228,7 @@ def kernel(m, max_geom_pairs=None, max_contact_points=None):
         "PRE_MAXCON": found, "PRE_POINTS": found if max_contact_points is None else max_contact_points,
         "PRE_TABLE_WORDS": soft_adjoint.table_words(table), "PRE_HEAD_WORDS": soft_adjoint.HEAD_WORDS,
         "PRE_ROW_WORDS": soft_adjoint.ROW_WORDS, "PRE_PARAMS": soft_adjoint.PARAMS, "PRE_WIDTH": 6}
+    defines["PRE_PACK"] = 2 if 2 * defines["PRE_NCAND"] <= 32 else 1
     text = "".join(f"#define {k} {v}\n" for k, v in defines.items())
     text += arr("c_pre_all", keep) + arr("c_pre_group", [p for g in culled for p in g])
     text += arr("c_pre_start", np.cumsum([0] + [len(g) for g in culled]).tolist())

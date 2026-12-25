@@ -42,7 +42,7 @@ extern "C" int pre_upload(const float* p, cudaStream_t st) {
 }
 extern "C" int pre_launch(cudaStream_t st, int nw, int nsub, const float* tape, const float* com, const float* soft,
                           float* table) {
-  k_precontact<<<nw * nsub, 32, 0, st>>>(nw, nsub, tape, com, soft, table);
+  k_precontact<<<(nw * nsub + PRE_PACK - 1) / PRE_PACK, 32, 0, st>>>(nw, nsub, tape, com, soft, table);
   return (int)cudaGetLastError();
 }
 """
@@ -278,9 +278,9 @@ class SoftAdjoint:
                  contact_stop_grad=False, contact_grad_clip_wrt_med=0.0):
         """jax_ffi.backward of a tape with the softened rows: (g_qpos, g_qvel, g_ctrl, info, g_soft), then g_params and
         g_friction in a build with params. soft: softening()'s parameters, (9,) or one row per world, (B, 9); g_soft: each
-        world's gradient by its own, (B, 9), or None with soft_grad False, which saves its time. The precontact solimp takes part in a precontact build only.
-        contact_grad_clip_wrt_med: forest_engine.grad_clip's k (0: no clip), whose median is over the worlds of the
-        call."""
+        world's gradient by its own, (B, 9), or None with soft_grad False, which saves its time. The precontact solimp
+        takes part in a precontact build only. contact_grad_clip_wrt_med: forest_engine.grad_clip's k (0: no clip), whose
+        median is over the worlds of the call."""
         import jax
         import jax.numpy as jnp
         clip = np.float32(contact_grad_clip_wrt_med)

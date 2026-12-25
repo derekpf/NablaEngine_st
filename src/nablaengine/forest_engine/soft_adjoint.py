@@ -91,7 +91,7 @@ FIELDS = r"""
   const float* pre;  // the substep's precontact table (forest_engine.precontact), its count
   int npre;
   float flk[NV], lmk[NV], lmf[NV];  // the friction loss rows' slope, the limit rows' slope and -force, per dof
-  float sgx[NGEOMC][3], sgq[NGEOMC][4];  // the collision geoms' poses for adj_soft_hessian
+  float gx[NGEOMC][3], gq[NGEOMC][4];  // the collision geoms' poses (soft_replay)
   alignas(16) float scb[CHOL_CB];  // SOFT_CHOL's scratch
 """ + grad_clip.FIELD
 
@@ -355,22 +355,46 @@ __device__ __forceinline__ void soft_total(Adj& s, const float* g, int lane) {
 """
 DEVICE_ANCHOR = surrogate.PARAM_ANCHOR
 DECL = (surrogate.DECL_ANCHOR,
-        "__device__ __noinline__ void adj_soft_hessian(Adj& s, int lane);  // (soft_adjoint)\n" + surrogate.DECL_ANCHOR)
+        "struct SoftReplay;  // (soft_adjoint)\n"
+        "__device__ __noinline__ void adj_soft_hessian(Adj& s, const SoftReplay* geo, int lane);\n"
+        + surrogate.DECL_ANCHOR)
 
 SOLVE = (surrogate.SOLVE,
          "  for (int e = lane; e < NTRI; e += 32) s.L[e] = __ldcs(rec + OFF_LH + e);\n"
          "  for (int i = lane; i < NV; i += 32) s.lam[i] = s.abar[i];\n"
          "  __syncwarp();\n"
-         "  adj_soft_hessian(s, lane);  // (soft_adjoint)\n"
+         "  adj_soft_hessian(s, geo, lane);  // (soft_adjoint)\n"
          "  SOFT_CHOL(s.L, s.L, s.lam, lane, s.scb);\n}\n")
+
+REPLAY = r"""
+// the replay of a contact of the tape on its lane, for adj_soft_hessian and adj_contacts: a mesh pair's is a search
+struct SoftReplay { int br; float d, p[3], fr[9], nu; @REC@ };
+#define SOFT_BATCHES ((MAXCON + 31) / 32)
+__device__ __noinline__ void soft_replay(Adj& s, SoftReplay* geo, int lane) {
+  LANE_BOUND(lane);
+@POSES@
+  __syncwarp();
+  const int ncon = uniform_int(s.hdr & 255, 8);
+  for (int c = lane; c < ncon; c += 32) {
+    const bool on = true;  // (the selection's)
+    const unsigned e = s.con[c];
+    const int pair = e & 0xFFFFu, slot = e >> 16;
+@USE@
+    if (!use) continue;
+    SoftReplay& o = geo[c >> 5];
+@REPLAY@
+  }
+}
+"""
 
 HESSIAN = r"""
 #define SOFT_NH ((NV + 31) / 32)
-// what softening one contact adds to the Hessian, one lane per contact: cw = its point (0-2), frame (3-11) and the
-// symmetric block B = sum_ee' P_e (K - Z D)_ee' P_e' on the contact's components (n, t1, t2, the normal's angular row),
-// P_e = n + sm (component c_e): B_00, B_01, B_02, B_03, B_11, B_22, B_33 (12-18; the pyramid's others are 0)
+// what softening one contact adds to the Hessian, one lane per contact: G (its upper triangle by rows) of the relative
+// motion (linear about ref, angular) of the contact's bodies, G = T' B T with the contact's components (n, t1, t2, the
+// normal's angular row) as T's rows and B = sum_ee' P_e (K - Z D)_ee' P_e', P_e = n + sm (component c_e), whose entries
+// are 0 but for the first row's and the diagonal's
 __device__ __forceinline__ void soft_block(const Adj& s, int pair, const float* p, const float* fr, const SoftImp& si,
-                                           unsigned zone, float* cw) {
+                                           unsigned zone, const float* ref, float* G) {
   const int dim = PDIM(pair), nr = soft_nrow(dim);
   const float mu = PMU(pair), mus = soft_mus(pair);
   float V[3], O[3], y[SOFT_ROWS];
@@ -379,22 +403,38 @@ __device__ __forceinline__ void soft_block(const Adj& s, int pair, const float* 
   SOFT_EACH_ROW(e, nr) y[e] = yf[0] + soft_edge(e, dim, mu, mus) * yf[SOFT_COMP(e)] + si.g;
   SoftRows o;
   soft_rows(y, nr, si.D, si.ell, s.sf.slip, s.sf.lift, o);
-  for (int t = 0; t < 3; t++) cw[t] = p[t];
-  for (int t = 0; t < 9; t++) cw[3 + t] = fr[t];
-  float* B = cw + 12;
-  B[0] = nr * nr * o.c;
+  float B0[4] = {nr * nr * o.c, 0.f, 0.f, 0.f}, B[4] = {0.f, 0.f, 0.f, 0.f};  // the first row, the diagonal after it
   SOFT_EACH_ROW(e, nr) {  // (the rows sum to nr n: 1 ft' + ft 1' and 1 1' reach only B's first row)
     const int c = SOFT_COMP(e);
     const float sm = soft_edge(e, dim, mu, mus), dk = o.k[e] - ((zone >> e) & 1u ? si.D : 0.f), al = -nr * o.a * o.ft[e];
-    B[0] += dk + 2.f * al;
-    B[c] += sm * (dk + al);
-    B[3 + c] += sm * sm * dk;
+    B0[0] += dk + 2.f * al;
+    B0[c] += sm * (dk + al);
+    B[c] += sm * sm * dk;
   }
+  float T[4][6], BT[4][6];
+  const float d[3] = {p[0] - ref[0], p[1] - ref[1], p[2] - ref[2]};
+#pragma unroll
+  for (int c = 0; c < 3; c++) {
+    for (int t = 0; t < 3; t++) T[c][t] = fr[3 * c + t];
+    cross(d, fr + 3 * c, T[c] + 3);
+  }
+  for (int t = 0; t < 3; t++) { T[3][t] = 0.f; T[3][3 + t] = fr[t]; }
+#pragma unroll
+  for (int t = 0; t < 6; t++) {
+    BT[0][t] = B0[0] * T[0][t] + B0[1] * T[1][t] + B0[2] * T[2][t] + B0[3] * T[3][t];
+    for (int c = 1; c < 4; c++) BT[c][t] = B0[c] * T[0][t] + B[c] * T[c][t];
+  }
+  int q = 0;
+#pragma unroll
+  for (int i = 0; i < 6; i++)
+#pragma unroll
+    for (int j = i; j < 6; j++)
+      G[q++] = T[0][i] * BT[0][j] + T[1][i] * BT[1][j] + T[2][i] * BT[2][j] + T[3][i] * BT[3][j];
 }
 
 // s.L holds the factor of the hard Hessian on entry and the softened Hessian on return; s.flk, s.lmk, s.lmf: the dof
 // rows' slopes and forces for adj_limits
-__device__ __noinline__ void adj_soft_hessian(Adj& s, int lane) {
+__device__ __noinline__ void adj_soft_hessian(Adj& s, const SoftReplay* geo, int lane) {
   LANE_BOUND(lane);
   const unsigned below = (1u << lane) - 1u;
   for (int i = NV - 1; i >= 0; i--) {  // H = L L' in place: row i from the rows <= i of L
@@ -432,22 +472,25 @@ __device__ __noinline__ void adj_soft_hessian(Adj& s, int lane) {
     }
     nl += __popc(bal);
   }
-  for (int g = lane; g < NGEOMC; g += 32) {  // the contacts, with adj_contacts' geom poses, rows and selection
-    const int b = c_gbody[g];
-#if NFIX
-    if (c_fixg[g] >= 0) { geom_pose(g, s.fixq[c_fixg[g]], s.fixx[c_fixg[g]], s.sgx[g], s.sgq[g]); continue; }
-#endif
-    geom_pose(g, s.Q[b], s.X[b], s.sgx[g], s.sgq[g]);
-  }
-  __syncwarp();
+  __syncwarp();  // the contacts, with adj_contacts' rows and selection
   const int ncon = uniform_int(s.hdr & 255, 8), ntot = ncon + uniform_int(s.npre, 8);
   const int nlim = ((unsigned)s.hdr >> 18) & 63;
+  bool slide[SOFT_NH];  // the lane's dofs: translations along axis, or rotations about it
+  float axis[SOFT_NH][3];
+#pragma unroll
+  for (int t = 0; t < SOFT_NH; t++) {
+    const int i = min(lane + 32 * t, NV - 1), b = c_dofbody[i], jt = JT_OF(b), k = i - c_dadr[b];
+    const float e[3] = {k % 3 == 0 ? 1.f : 0.f, k % 3 == 1 ? 1.f : 0.f, k % 3 == 2 ? 1.f : 0.f};
+    slide[t] = jt == JSLIDE || (jt == JFREE && k < 3);
+    if (jt == JFREE && k < 3) for (int q = 0; q < 3; q++) axis[t][q] = e[q];
+    else qrot(s.Q[b], jt == JFREE ? e : c_axis + 3 * b, axis[t]);
+  }
   int ntri = 0, nquad = 0;
   for (int c0 = 0; c0 < ntot; c0 += 32) {
-    const int c = c0 + lane, nb = min(32, ntot - c0);
+    const int c = c0 + lane;
     const bool on = c < ncon && (s.sf.slip > 0.f || s.sf.lift > 0.f);  // (hard contacts are in the factor)
     const unsigned e = on ? s.con[c] : 0u;
-    const int slot = e >> 16, dim = on ? PDIM(e & 0xFFFFu) : 0;
+    const int dim = on ? PDIM(e & 0xFFFFu) : 0;
     int pair = e & 0xFFFFu;
     const unsigned b3 = __ballot_sync(0xffffffffu, dim >= 3), b4 = __ballot_sync(0xffffffffu, dim == 4);
 @ROW0@
@@ -455,61 +498,65 @@ __device__ __noinline__ void adj_soft_hessian(Adj& s, int lane) {
     ntri += __popc(b3);
     nquad += __popc(b4);
 @USE@
-    float cw[19];
+    float cw[21], ref[3];
 #pragma unroll
-    for (int q = 0; q < 19; q++) cw[q] = 0.f;
-    int cp = -1;  // the pair
-    if (use && r0x < NEFC) {
+    for (int q = 0; q < 21; q++) cw[q] = 0.f;
+    if (c >= ncon && c < ntot) pair = (int)__float_as_uint(s.pre[SOFT_HEAD_WORDS + SOFT_ROW_WORDS * (c - ncon)]);
+    const int b1 = c_gbody[PG1(pair)], b2 = c_gbody[PG2(pair)];
+    for (int t = 0; t < 3; t++) ref[t] = s.X[b2 ? b2 : b1][t];
+    if (use && r0x < NEFC && geo[c >> 5].br >= 0) {
       unsigned long long zz = s.zone[r0x >> 5];
       if ((r0x >> 5) + 1 < (NEFC + 31) / 32) zz |= (unsigned long long)s.zone[(r0x >> 5) + 1] << 32;
-      float d, p[3], fr[9], nu;
-@REPLAY@
-      soft_block(s, pair, p, fr, soft_touching(pair, PMU(pair), d), (unsigned)(zz >> (r0x & 31)), cw);
-      cp = pair;
+      const SoftReplay& o = geo[c >> 5];
+      soft_block(s, pair, o.p, o.fr, soft_touching(pair, PMU(pair), o.d), (unsigned)(zz >> (r0x & 31)), ref,
+                 cw);
     } else if (c >= ncon && c < ntot) {
       const float* row = s.pre + SOFT_HEAD_WORDS + SOFT_ROW_WORDS * (c - ncon);
       const float p[3] = {row[2], row[3], row[4]};
       float fr[9];
-      cp = pair = (int)__float_as_uint(row[0]);
       soft_frame(row, fr);
-      soft_block(s, pair, p, fr, soft_separated(pair, PMU(pair), soft_curve(s.sf.solimp, row[1])), 0u, cw);
+      soft_block(s, pair, p, fr, soft_separated(pair, PMU(pair), soft_curve(s.sf.solimp, row[1])), 0u, ref, cw);
     }
     bool any = false;  // (softening leaves a contact far from its switches as it is)
 #pragma unroll
-    for (int q = 12; q < 19; q++) any = any || cw[q] != 0.f;
-    if (!any) cp = -1;
+    for (int q = 0; q < 21; q++) any = any || cw[q] != 0.f;
+    const int bodies = any ? b1 | b2 << 8 : -1;
+    unsigned todo = __ballot_sync(0xffffffffu, any);
 #pragma unroll 1
-    for (int j = 0; j < nb; j++) {  // H += J' B J, J the rows of the contact's components on its support's dofs
-      const int pj = __shfl_sync(0xffffffffu, cp, j);
-      if (UNIFORM(pj < 0)) continue;
-      float w[19];
+    while (UNIFORM(todo)) {  // H += J' G J for the contacts between two bodies, J their relative motion about ref
+      const int bs = __shfl_sync(0xffffffffu, bodies, __ffs((int)todo) - 1), c1 = bs & 255, c2 = bs >> 8;
+      unsigned same = __ballot_sync(0xffffffffu, bodies == bs);
+      todo &= ~same;
+      float G[21], J[SOFT_NH][6], GJ[SOFT_NH][6];
 #pragma unroll
-      for (int q = 0; q < 19; q++) w[q] = __shfl_sync(0xffffffffu, cw[q], j);
-      const float* B = w + 12;
-      const BodyMask m1 = c_ancmask[c_gbody[PG1(pj)]], m2 = c_ancmask[c_gbody[PG2(pj)]];
-      float J[SOFT_NH][4], BJ[SOFT_NH][4];
+      for (int q = 0; q < 21; q++) G[q] = 0.f;
+#pragma unroll 1
+      for (; UNIFORM(same); same &= same - 1u) {
+        const int j = __ffs((int)same) - 1;
+#pragma unroll
+        for (int q = 0; q < 21; q++) G[q] += __shfl_sync(0xffffffffu, cw[q], j);
+      }
+      const BodyMask m1 = c_ancmask[c1], m2 = c_ancmask[c2];
+      const float* X0 = s.X[c2 ? c2 : c1];
 #pragma unroll
       for (int t = 0; t < SOFT_NH; t++) {
         const int i = lane + 32 * t, b = i < NV ? c_dofbody[i] : 0;
-        float col[3] = {0.f, 0.f, 0.f}, ang[3] = {0.f, 0.f, 0.f};
+        float *lin = J[t], *ang = J[t] + 3;
+        for (int q = 0; q < 6; q++) J[t][q] = 0.f;
         if (i < NV && (((m1 ^ m2) >> b) & 1u)) {
           const float sg = (m2 >> b) & 1u ? 1.f : -1.f;
-          const int jt = JT_OF(b), k = i - c_dadr[b];
-          float z[3], r[3];
-          if (jt == JFREE && k < 3) {
-            col[k] = sg;
-          } else {
-            const float ek[3] = {k == 3 ? sg : 0.f, k == 4 ? sg : 0.f, k == 5 ? sg : 0.f};
-            const float ax[3] = {sg * c_axis[3 * b], sg * c_axis[3 * b + 1], sg * c_axis[3 * b + 2]};
-            qrot(s.Q[b], jt == JFREE ? ek : ax, z);
-            for (int q = 0; q < 3; q++) { r[q] = w[q] - s.X[b][q]; (jt == JSLIDE ? col : ang)[q] = z[q]; }
-            if (jt != JSLIDE) cross(z, r, col);
+          for (int q = 0; q < 3; q++) (slide[t] ? lin : ang)[q] = sg * axis[t][q];
+          if (!slide[t]) {
+            const float d[3] = {X0[0] - s.X[b][0], X0[1] - s.X[b][1], X0[2] - s.X[b][2]};
+            cross(ang, d, lin);
           }
         }
-        J[t][0] = dot3(w + 3, col); J[t][1] = dot3(w + 6, col); J[t][2] = dot3(w + 9, col); J[t][3] = dot3(w + 3, ang);
-        BJ[t][0] = B[0] * J[t][0] + B[1] * J[t][1] + B[2] * J[t][2] + B[3] * J[t][3];
 #pragma unroll
-        for (int q = 1; q < 4; q++) BJ[t][q] = B[q] * J[t][0] + B[3 + q] * J[t][q];
+        for (int a = 0; a < 6; a++) {
+          GJ[t][a] = 0.f;
+#pragma unroll
+          for (int e = 0; e < 6; e++) GJ[t][a] += G[a < e ? a * (11 - a) / 2 + e : e * (11 - e) / 2 + a] * J[t][e];
+        }
       }
       BodyMask hb = (m1 ^ m2) & ~(BodyMask)1;
 #pragma unroll 1
@@ -518,13 +565,18 @@ __device__ __noinline__ void adj_soft_hessian(Adj& s, int lane) {
         hb &= hb - 1;
 #pragma unroll 1
         for (int a = c_dadr[b]; a < c_dadr[b] + nd; a++) {
-          float Ja[4];
+          float h[SOFT_NH];
 #pragma unroll
-          for (int q = 0; q < 4; q++) Ja[q] = __shfl_sync(0xffffffffu, J[SOFT_NH > 1 ? a >> 5 : 0][q], a & 31);
+          for (int t = 0; t < SOFT_NH; t++) h[t] = 0.f;
+#pragma unroll
+          for (int q = 0; q < 6; q++) {
+            const float Ja = __shfl_sync(0xffffffffu, J[SOFT_NH > 1 ? a >> 5 : 0][q], a & 31);
+#pragma unroll
+            for (int t = 0; t < SOFT_NH; t++) h[t] += Ja * GJ[t][q];
+          }
 #pragma unroll
           for (int t = 0; t < SOFT_NH; t++)
-            if (lane + 32 * t <= a)
-              s.L[TRI(a, lane + 32 * t)] += Ja[0] * BJ[t][0] + Ja[1] * BJ[t][1] + Ja[2] * BJ[t][2] + Ja[3] * BJ[t][3];
+            if (lane + 32 * t <= a) s.L[TRI(a, lane + 32 * t)] += h[t];
         }
       }
     }
@@ -603,6 +655,8 @@ STOP_GRAD = ("  contact_pbar_motion(Wv, Wa, Wl, Ov, Oa, Ol, cot + 1);\n",
 PRIMITIVE = ("  if (zone) {  // the primitive's VJP", "  if (active) {  // the primitive's VJP")
 
 CONTACT_LOOP = (
+    ("adj_contacts(Adj& s, int lane, float* dbg_in) {",
+     "adj_contacts(Adj& s, const SoftReplay* geo, int lane, float* dbg_in) {"),
     ("    float cw[CS_N];", "    float cw[CS_N + SOFT_CON];"),
     ("    for (int k = 0; k < CS_N; k++) cw[k] = 0.f;", "    for (int k = 0; k < CS_N + SOFT_CON; k++) cw[k] = 0.f;"),
     ("  for (int c0 = 0; c0 < ncon; c0 += 32) {\n    const int c = c0 + lane, nb = min(32, ncon - c0);\n",
@@ -620,8 +674,15 @@ CONTACT_LOOP = (
      "                 cb >= 0, c < ncon && !(cb & 255), cw);\n"
      "    if (s.sf.grad) soft_total(s, cw + CS_N, lane);\n"
      "    const unsigned skip = __ballot_sync(0xffffffffu, on && !use)"))
-_USED = re.compile(r"      if \(zone((?: && dr != ADJ_NO_REPLAY)?)\) cb = ")
 
+SOLVES_SIG = ("void adj_solves(Adj& s, const float* rec, int lane) {",
+              "void adj_solves(Adj& s, const float* rec, const SoftReplay* geo, int lane) {")
+SUBSTEP = (("  // A0\n", "  SoftReplay geo[SOFT_BATCHES];  // (soft_adjoint: the lane's contacts)\n  // A0\n"),
+           ("  adj_solves(s, rec, lane);", "  soft_replay(s, geo, lane);\n  adj_solves(s, rec, geo, lane);"),
+           ("adj_contacts<true>(s, lane,", "adj_contacts<true>(s, geo, lane,"),
+           ("adj_contacts<false>(s, lane,", "adj_contacts<false>(s, geo, lane,"))
+_POSES = r"  for \(int g = lane; g < NGEOMC; g \+= 32\) \{  // geom_poses \(step\.py\)\n(?:.*\n)*?  \}\n"
+_UNION_POSES = r"^          float gx\[NGEOMC\]\[3\], gq\[NGEOMC\]\[4\];[^\n]*\n"  # (FIELDS has them)
 KERNEL_SIG = (surrogate.KERNEL_SIG[0], "                          const float* ctrl ADJ_SOFT_PARAM, const float* soft, "
               "int stop_grad, const float* pre,\n                          int only, float* clip, float* gsoft) {\n")
 KERNEL_INIT = (surrogate.KERNEL_INIT[0], surrogate.KERNEL_INIT[0] + "  if (lane == 0) {  // (soft_adjoint)\n"
@@ -646,10 +707,18 @@ UNIT = (("int* info, const float* ctrl, float clamp_soft) {",
         ("ADJ_SOFT_ARG(clamp_soft));", "ADJ_SOFT_ARG(clamp_soft), soft, stop_grad, pre, only, clip, gsoft);"))
 
 
-def _rep(src, a, b):
+def _rep(src, a, b, first=False):
+    if first and a in src:
+        return src.replace(a, b, 1)
     if src.count(a) != 1:
         raise RuntimeError(f"forest_engine.soft_adjoint: anchor found {src.count(a)} times: {a[:90]!r}")
     return src.replace(a, b)
+
+
+def _edit(src, edits):
+    for a, b in edits:
+        src = _rep(src, a, b)
+    return src
 
 
 def _find(pattern, src, what):
@@ -665,15 +734,22 @@ def _function(src, head):
     return src[i:src.index("\n}\n", i) + 3]
 
 
-def _replay(contact_one):
-    """adj_contact_one's replay of a contact's distance, point and frame, on adj_soft_hessian's geom poses."""
+def _share_replay(contact_one):
+    """(adj_contact_one with the replay it is given, soft_replay's lines of the same replay, whether it has a CyRec)."""
     call = _find(r"^  const int br = (adj_pair_geom[^\n]*;)\n", contact_one, "adj_contact_one's replay")
-    margin = "  d = RSUB(d, PMARGIN(pair));"
-    lines = ["      CyRec crec;", "      crec.kind = -1;"] if "&crec" in call else []
-    lines.append("      " + call.replace("s.gx, s.gq", "s.sgx, s.sgq"))
-    if margin in contact_one:
-        lines.append("    " + margin)
-    return "\n".join(lines)
+    margin = re.findall(r"^  d = RSUB\(d, PMARGIN\(pair\)\);[^\n]*\n", contact_one, flags=re.M)
+    rec = "&crec" in call
+    fill = ["o.rec.kind = -1;"] if rec else []
+    fill.append("o.br = " + call.replace("&d, p, fr, &nu", "&o.d, o.p, o.fr, &o.nu").replace("&crec", "&o.rec"))
+    if margin:
+        fill.append("o.d = RSUB(o.d, PMARGIN(pair));")
+        contact_one = _rep(contact_one, margin[0], "")
+    contact_one = _rep(contact_one, ") {\n", ", const SoftReplay& rp) {  // (soft_adjoint: rp)\n", first=True)
+    contact_one = _rep(contact_one, "  float d, p[3], fr[9], nu;\n",
+                       "  const float d = rp.d, *p = rp.p, *fr = rp.fr, nu = rp.nu;\n")
+    contact_one = _rep(contact_one, f"  const int br = {call}\n",
+                       "  const int br = rp.br;\n" + ("  crec = rp.rec;\n" if rec else ""))
+    return contact_one, "\n".join("    " + x for x in fill), rec
 
 
 def check(m):
@@ -699,30 +775,35 @@ def apply(unit, maxcon):
     limit_row = _find(r"^(      const int r = [^\n]*nl \+[^\n]*)\n", limits, "adj_limits' limit row")
     contacts = _function(unit, "void adj_contacts(Adj& s, int lane")
     use = _find(r"^(    const bool use = [^;]*;[^\n]*)\n", contacts, "adj_contacts' selection")
+    poses = _find(_POSES, contacts, "adj_contacts' geom poses")
+    call = _find(r"adj_contact_one\(s, c, [^()\n]*\)", contacts, "adj_contacts' call of adj_contact_one")
+    used = _find(r"^      if \(zone(?: && dr != ADJ_NO_REPLAY)?\) cb = ", contacts, "adj_contacts' use of a contact")
     one = _function(unit, "float adj_contact_one(Adj& s, int c, int pair")
+    new_one, replay, rec = _share_replay(one)
+    substep = _function(unit, "void adj_substep(Adj& s, const float* rec")
     floss = FLOSS[0] in unit
     words = (f"#define SOFT_MAXPRE {maxcon}\n#define SOFT_HEAD_WORDS {HEAD_WORDS}\n#define SOFT_ROW_WORDS {ROW_WORDS}\n"
              f"#define SOFT_TABLE_WORDS {table_words(maxcon)}\n")
+    shared = (REPLAY.replace("@REC@", "CyRec rec;" if rec else "").replace("@POSES@", poses.rstrip("\n"))
+              .replace("@USE@", use).replace("@REPLAY@", replay))
     hessian = (HESSIAN.replace("@FLOSS@", FLOSS_HESSIAN if floss else "").replace("@LIMIT_ROW@", limit_row)
-               .replace("@ROW0@", row0).replace("@USE@", use).replace("@REPLAY@", _replay(one)))
+               .replace("@ROW0@", row0).replace("@USE@", use))
+    new_substep = substep
+    for a, b in SUBSTEP:
+        if a not in substep:
+            raise RuntimeError(f"forest_engine.soft_adjoint: adj_substep's {a!r}")
+        new_substep = new_substep.replace(a, b)
     end = surrogate.ADJ_STRUCT[0]
-    edits = [(STRUCT_ANCHOR, f"#define SOFT_PARAMS {PARAMS}\n" + STRUCT + STRUCT_ANCHOR), (end, end[:-len("};")] + FIELDS.lstrip("\n") + "};"),
-             (DEVICE_ANCHOR, words + grad_clip.DEVICE + DEVICE + DEVICE_ANCHOR), DECL, SOLVE, LIMIT, PSI,
-             STOP_GRAD, PRIMITIVE, (HESSIAN_ANCHOR, hessian + HESSIAN_ANCHOR), KERNEL_SIG, KERNEL_INIT, KERNEL_LOOP,
-             KERNEL_STEP, KERNEL_END, *UNIT]
-    if floss:
-        edits.append(FLOSS)
-    new = contacts
-    for a, b in CONTACT_LOOP:
-        new = _rep(new, a, b)
-    new, n = _USED.subn(r"      if (soft_used(cw)\1) cb = ", new)
-    if n != 1:
-        raise RuntimeError(f"forest_engine.soft_adjoint: adj_contacts' use of a contact found {n} times")
-    unit = _rep(unit, contacts, new)
-    new = limits
-    for a, b in LIMIT_SUMS:
-        new = _rep(new, a, b)
-    unit = _rep(unit, limits, new)
-    for a, b in edits:
-        unit = _rep(unit, a, b)
+    for old, new in (
+            (contacts, _edit(contacts, ((poses, ""), (call, call[:-1] + ", geo[c >> 5])"),
+                                        (used, used.replace("zone", "soft_used(cw)")), *CONTACT_LOOP))),
+            (limits, _edit(limits, LIMIT_SUMS)), (one, new_one), (substep, new_substep)):
+        unit = _rep(unit, old, new)
+    unit = _edit(unit, (
+        (STRUCT_ANCHOR, f"#define SOFT_PARAMS {PARAMS}\n" + STRUCT + STRUCT_ANCHOR),
+        (_find(_UNION_POSES, unit, "Adj's geom poses"), ""),
+        (end, end[:-len("};")] + FIELDS.lstrip("\n") + "};"),
+        (DEVICE_ANCHOR, words + grad_clip.DEVICE + DEVICE + shared + DEVICE_ANCHOR), DECL, SOLVES_SIG, SOLVE, LIMIT,
+        PSI, STOP_GRAD, PRIMITIVE, (HESSIAN_ANCHOR, hessian + HESSIAN_ANCHOR), KERNEL_SIG, KERNEL_INIT, KERNEL_LOOP,
+        KERNEL_STEP, KERNEL_END, *UNIT, *((FLOSS,) if floss else ())))
     return unit + grad_clip.KERNELS

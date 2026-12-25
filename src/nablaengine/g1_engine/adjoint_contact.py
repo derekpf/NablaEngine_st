@@ -547,7 +547,8 @@ __device__ __forceinline__ void hf_box_vjp(const HfCon& con, const float* hh, co
 
 // A terrain contact (virtual pair NPAIR + t: geom 1 the static terrain, geom 2 the robot geom of type gt, size sz, pose
 // p2 / q2) with tape slot k | element << 8 (aux: a heightfield contact's prism, the tape's taux): the replay (dist, pos,
-// fr: the forward's bits, by the same __noinline__ geometry, step.TERRAIN_DEVICE) and, with cot = (dbar, pbar, frbar), gb[6..11] = the robot geom's pose cotangents
+// fr: the forward's bits, by the same __noinline__ geometry, step.TERRAIN_DEVICE) and, with cot = (dbar, pbar, frbar),
+// gb[6..11] = the robot geom's pose cotangents
 // (gb[0..5] = 0). The contact's point on the robot geom is a material point c = p2 + w l axis: the sphere centre (w = 0),
 // a capsule_box candidate (w: its segment parameter) or a heightfield sample point (w fixed); w is held constant (exact
 // at the segment ends and for the distance at an interior minimum, by the envelope theorem; the candidate's sliding
