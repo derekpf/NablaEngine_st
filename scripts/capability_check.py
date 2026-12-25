@@ -397,8 +397,9 @@ def variants():
         boxbox=("a box-box pair at MuJoCo's native-CCD defaults (forward scope): supported", boxbox, "forward",
                 set()),
         boxbox_ccd=("a box-box pair with ccd_iterations 5 (forward scope)", boxbox_ccd, "forward", {"H14d"}),
-        boxbox_margin=("a box-box pair with a contact margin on the G1-class G1 (forest scope): nablaengine.ccd's "
-                       "box-box path has no margin", boxbox_margin, "forest", {"T10"}),
+        boxbox_margin=("a box-box pair with a contact margin on the G1-class G1 (forest scope): supported "
+                       "(g1_engine.cylccd's CCD, not nablaengine.ccd's: model_hooks.sbb_boxbox)", boxbox_margin, "forest",
+                       set()),
         cylinder_margin=("contact margins on the cylinder shin's convex pairs (forest scope): supported "
                          "(forest_engine.margin_convex)", cylinder_margin, "forest", set()),
         renamed=("bodies, joints and geoms renamed (not torso_link): supported", renamed, "engine", set()),

@@ -547,8 +547,7 @@ def check_forest(m, foot_pairs=None, com_body=None):
     _mg = load("nablaengine.forest_engine", FOREST, "margin")
     mgbad = _mg.problems(m)
     add("T10", not mgbad, "no pair adhesion; contact margins / gaps >= 0 on pair types the forest engine collides "
-        "(forest_engine.margin, forest_engine.margin_convex: not two pairs of the same geoms with different margins, "
-        "no box-box margin on a G1-class model)", dict(n=len(mgbad), pairs=mgbad[:8]))
+        "(forest_engine.margin, forest_engine.margin_convex: not two pairs of the same geoms with different margins)", dict(n=len(mgbad), pairs=mgbad[:8]))
     if m.npair and not types - FOREST_TYPES and nb <= 128 and nv <= 128:
         _st = load("nablaengine.forest_engine", FOREST, "step")
         ksup = int(_st.max_support(m))

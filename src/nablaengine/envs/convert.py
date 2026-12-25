@@ -569,10 +569,13 @@ def _retarget_sensors(spec, m0, static, notes):
 
 def _untarget_static(spec, static, notes):
     """Fixes the lights and cameras that aim at a static body (targetbody / targetbodycom modes): MuJoCo does not fuse
-    a body they target, and their aim is visual only."""
+    a body they target, and their aim is visual only (but for a camera that a sensor reads, which keeps it)."""
     aimed = (int(mujoco.mjtCamLight.mjCAMLIGHT_TARGETBODY), int(mujoco.mjtCamLight.mjCAMLIGHT_TARGETBODYCOM))
+    camera = int(mujoco.mjtObj.mjOBJ_CAMERA)
+    read = {name for se in spec.sensors for t, name in ((se.objtype, se.objname), (se.reftype, se.refname))
+            if int(t) == camera}
     fixed = []
-    for el in list(spec.lights) + list(spec.cameras):
+    for el in list(spec.lights) + [c for c in spec.cameras if c.name not in read]:
         if int(el.mode) in aimed and el.targetbody in static:
             el.mode, el.targetbody = mujoco.mjtCamLight.mjCAMLIGHT_FIXED, ""
             fixed.append(el.name or "(unnamed)")

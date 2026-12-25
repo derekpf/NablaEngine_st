@@ -1,6 +1,4 @@
 """Terrain builds on the forest engine (nablaengine.terrain; the tree engine's g1_engine.step.TERRAIN_DEVICE text)."""
-import re
-
 import mujoco
 import numpy as np
 

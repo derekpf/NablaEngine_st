@@ -2705,11 +2705,13 @@ __device__ __noinline__ bool terrain_hfield_point(int j, int gt, const float* sz
 //  - disjoint from the prism: for every prism face whose face region the core's points project into, the two ends of
 //    that part of the core (each one's exact distance to the prism is its height above the face); and the closest
 //    pair when it lies on a prism edge or vertex (point-to-point normal);
-//  - intersecting the prism: the minimum translation by the separating axes (face normals, axis x edge directions),
-//    at the core's deepest point along it (the middle of the core where the core is parallel to the face).
+//  - intersecting the prism: the minimum translation by the separating axes (face normals, axis x the direction of an
+//    edge that supports the prism there), at the core's deepest point along it: where the core crosses the edge, or its
+//    end below the face (the middle of its part over the face where it is parallel to it).
 // On a flat heightfield this gives the plane's contacts (a capsule: its two ends). Contact types for the adjoint:
 // HF_FACE (constant normal), HF_POINT (normal from a prism vertex q to the core point), HF_EDGE + i (from the point q of
-// prism edge i, which follows the core point along it), HF_DEEP (constant normal).
+// prism edge i, which follows the core point along it; dist < -radius: the core is past the edge), HF_DEEP (constant
+// normal).
 // The geom's core, the prisms' vertices, the prism routine (hf_prism) and a chosen contact's geometry are written with
 // the explicit roundings (RMUL, RADD, RFMA: source.py) and inlined into the forward (hfield_native) and the adjoint's
 // replay (hfield_native_one): each copy computes the same bits in any kernel, compilation unit or -fmad setting. Inlined,
@@ -2722,6 +2724,8 @@ __device__ __noinline__ bool terrain_hfield_point(int j, int gt, const float* sz
 #define HF_BOX 3   // a prism vertex q against a box face (hf_prism_box)
 #define HF_EDGE 4  // + the prism edge's index (HF_EV)
 #define HF_EV {{0, 1}, {1, 2}, {2, 0}, {3, 4}, {4, 5}, {5, 3}, {0, 3}, {1, 4}, {2, 5}}  // vertices 0..2 top, 3..5 bottom
+#define HF_PARALLEL 1.2e-3f  // sin^2 of a capsule's axis and a prism edge, nearly parallel below it: where they are nearest
+                             // is held constant in the gradient (forest_engine.adjoint_contact's DK_ADJ_PARALLEL_EPS)
 #define HF_MIN_NEXT 1e-3f  // MuJoCo Warp's MIN_DIST_TO_NEXT_CONTACT (here a candidate below it is never taken)
 
 struct HfCand {  // a candidate (hfield frame): the core point x = a + t d, its prism point x - (dist + r) n
@@ -2820,33 +2824,51 @@ __device__ __forceinline__ void hf_prism(const float (*v)[3], float zb, const fl
   }
   if (hit) {  // minimum translation: axes fn (faces) and normalize(d x edge); push the core out along +u
     const float dd = dot3_rn(d, d);
-    float best = 3.4e38f, bu[3] = {0.f, 0.f, 1.f};
+    float best = 3.4e38f, bu[3] = {0.f, 0.f, 1.f}, bt = 0.5f, bq[3] = {0.f, 0.f, 0.f}, be[3] = {0.f, 0.f, 0.f};
+    int type = HF_DEEP;
 #pragma unroll
-    for (int ax = 0; ax < 14; ax++) {
-      float u[3];
-      if (ax < 5) {
+    for (int ax = 0; ax < 5; ax++) {
+      float pmax = -3.4e38f;
 #pragma unroll
-        for (int k = 0; k < 3; k++) u[k] = fn[ax][k];
-      } else {
-        const float *q0 = P[ev[ax - 5][0]], *q1 = P[ev[ax - 5][1]];
-        const float e[3] = {RSUB(q1[0], q0[0]), RSUB(q1[1], q0[1]), RSUB(q1[2], q0[2])};
-        cross_rn(d, e, u);
-        const float l2 = dot3_rn(u, u);
-        if (l2 <= RMUL(RMUL(1e-12f, dd), dot3_rn(e, e)) || l2 <= 1e-30f) continue;
-        const float il = rsqrtf(l2);
+      for (int i = 0; i < 6; i++) pmax = fmaxf(pmax, dot3_rn(fn[ax], P[i]));
+      const float sa = dot3_rn(fn[ax], a), pp = RSUB(pmax, fminf(sa, RADD(sa, dot3_rn(fn[ax], d))));
+      if (pp >= best) continue;
+      best = pp;
+      bt = ti0[ax] <= ti1[ax] ? RMUL(0.5f, RADD(ti0[ax], ti1[ax])) : 0.5f;
 #pragma unroll
-        for (int k = 0; k < 3; k++) u[k] = RMUL(u[k], il);
-      }
-      float pmax = -3.4e38f, pmin = 3.4e38f;
-#pragma unroll
-      for (int i = 0; i < 6; i++) { const float x = dot3_rn(u, P[i]); pmax = fmaxf(pmax, x); pmin = fminf(pmin, x); }
-      const float sa = dot3_rn(u, a), sb = RADD(sa, dot3_rn(u, d)), smin = fminf(sa, sb), smax = fmaxf(sa, sb);
-      const float pp = RSUB(pmax, smin), pm = RSUB(smax, pmin);  // translation along +u, along -u
-      if (pp < best) { best = pp; for (int k = 0; k < 3; k++) bu[k] = u[k]; }
-      if (ax >= 5 && pm < best) { best = pm; for (int k = 0; k < 3; k++) bu[k] = -u[k]; }
+      for (int k = 0; k < 3; k++) bu[k] = fn[ax][k];
     }
-    const float ud = dot3_rn(bu, d), tol = RMUL(1e-7f, sqrtf(dd));
-    emit(HF_DEEP, RSUB(-best, r), bu, ud > tol ? 0.f : (ud < -tol ? 1.f : 0.5f), 11);
+#pragma unroll
+    for (int i = 0; i < 9; i++) {
+      const float *q0 = P[ev[i][0]], *q1 = P[ev[i][1]], e[3] = {RSUB(q1[0], q0[0]), RSUB(q1[1], q0[1]), RSUB(q1[2], q0[2])};
+      float u[3], x[6], pmax = -3.4e38f, pmin = 3.4e38f;
+      cross_rn(d, e, u);
+      const float l2 = dot3_rn(u, u), le = RMUL(dd, dot3_rn(e, e));
+      if (l2 <= RMUL(1e-12f, le) || l2 <= 1e-30f) continue;
+      const float il = rsqrtf(l2);
+#pragma unroll
+      for (int k = 0; k < 3; k++) u[k] = RMUL(u[k], il);
+#pragma unroll
+      for (int j = 0; j < 6; j++) { x[j] = dot3_rn(u, P[j]); pmax = fmaxf(pmax, x[j]); pmin = fminf(pmin, x[j]); }
+      const float sa = dot3_rn(u, a), sb = RADD(sa, dot3_rn(u, d)), xa = x[ev[i][0]], xb = x[ev[i][1]];
+      const float pp = RSUB(pmax, fminf(sa, sb)), pm = RSUB(fmaxf(sa, sb), pmin);  // translation along +u, along -u
+      const float below = RMUL(best, 1.f - 1e-5f);  // (a face at the same depth is kept)
+      const bool up = fmaxf(xa, xb) == pmax && pp < below, down = fminf(xa, xb) == pmin && pm < below && !(up && pp <= pm);
+      if (!up && !down) continue;
+      best = down ? pm : pp;
+      type = l2 > RMUL(HF_PARALLEL, le) ? HF_EDGE + i : HF_DEEP;
+#pragma unroll
+      for (int k = 0; k < 3; k++) { bu[k] = down ? -u[k] : u[k]; bq[k] = q0[k]; be[k] = e[k]; }
+    }
+    if (dot3_rn(be, be) > 0.f) {
+      float s;
+      hf_segseg(a, d, bq, be, &bt, &s);
+      if (!(bt > 0.f && bt < 1.f && s > 0.f && s < 1.f)) type = HF_DEEP;
+    } else {
+      const float ud = dot3_rn(bu, d), tol = RMUL(1e-7f, sqrtf(dd));
+      if (fabsf(ud) > tol) bt = ud > 0.f ? 0.f : 1.f;
+    }
+    emit(type, RSUB(-best, r), bu, bt, 11);
     return;
   }
   // disjoint: the face-region ends in front of their face (exact distances), then the closest edge pair if it is closer
@@ -3100,13 +3122,13 @@ __device__ __noinline__ int hfield_native(int j, int gt, const float* sz, const 
   // farther point than that triangle and is dropped; convex ridges and peaks stay. A candidate inside the core
   // (0 < t < 1: a face-region end at a triangle boundary, an edge point) stays only where the core's distance to the
   // surface has a local minimum: the surface 0.5 mm along the core on either side is not closer (a ridge under the
-  // core; on a plane only the core's ends stay, as the plane's contacts). Penetrating cores (HF_DEEP) stay
+  // core; on a plane only the core's ends stay, as the plane's contacts). Penetrating cores stay
   const float dl = sqrtf(dot3(d, d));
   int nk = 0;
   for (int i = 0; i < nc; i++) {
     const HfCand& ci = cand[i];
     bool keep = true;
-    if (ci.type != HF_DEEP) {
+    if (RADD(ci.dist, r) >= 0.f) {
       float x[3], h = ci.dist + r;  // the core point and its distance to the candidate's prism
       for (int k = 0; k < 3; k++) x[k] = a[k] + ci.t * d[k];
       if (ci.type != HF_FACE) keep = hf_surf_dist(x, h, rmin, rmax, cmin, cmax, dx, dy, hs, hd, ncol) >= h - 1e-6f;
@@ -3229,6 +3251,26 @@ __device__ __forceinline__ void hf_box_pose(const float* hh, const float* gp, co
   }
 }
 
+// the extent of a box of axes A and half sizes sz along u to either side of its centre
+__device__ __forceinline__ float hf_box_extent(const float (*A)[3], const float* sz, const float* u) {
+  float e = 0.f;
+  for (int i = 0; i < 3; i++) e = RFMA(fabsf(dot3_rn(u, A[i])), sz[i], e);
+  return e;
+}
+// q in the box and q + depth n in the prism of vertices P and face normals F (top, sides, bottom), to within tol
+__device__ __forceinline__ bool hf_box_touches(const float (*P)[3], const float (*F)[3], const float (*A)[3],
+                                               const float* sz, const float* n, float depth, const float* q, float tol) {
+  for (int i = 0; i < 3; i++)
+    if (fabsf(dot3_rn(A[i], q)) > sz[i] + tol) return false;
+  for (int f = 0; f < 5; f++) {
+    const float* p0 = P[f == 4 ? 3 : (f ? f - 1 : 0)];
+    const float x[3] = {RFMA(depth, n[0], RSUB(q[0], p0[0])), RFMA(depth, n[1], RSUB(q[1], p0[1])),
+                        RFMA(depth, n[2], RSUB(q[2], p0[2]))};
+    if (dot3_rn(F[f], x) > tol) return false;
+  }
+  return true;
+}
+
 // a box (centre c, rotation R, half sizes sz) against the prism of top vertices v[0..2] (counterclockwise from above) and
 // bottom zb, hfield frame: false where they are apart, else the contact of the minimum translation, the least overlap
 // over the separating axes (the faces of both and the products of their edges)
@@ -3245,12 +3287,6 @@ __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, cons
   float best = 3.4e38f, n[3] = {0.f, 0.f, 1.f};
   int type = HF_FACE, ip = 0, ib = 0;  // the prism's vertex / edge, the box's axis of the best one
   const float support = 1e-5f, tie = 1e-7f;  // float32 leaves an edge's two ends some 1e-7 apart along u; a face wins a tie
-  // the box's extent along u to either side of its centre
-  auto extent = [&](const float* u) {
-    float e = 0.f;
-    for (int i = 0; i < 3; i++) e = RFMA(fabsf(dot3_rn(u, A[i])), sz[i], e);
-    return e;
-  };
   auto take = [&](float depth, const float* u, float sg, int ty, int p, int b) {
     best = depth; type = ty; ip = p; ib = b;
     for (int k = 0; k < 3; k++) n[k] = sg * u[k];
@@ -3268,7 +3304,7 @@ __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, cons
       for (int k = 0; k < 3; k++) u[k] = RMUL(u[k], il);
     }
     for (int k = 0; k < 3; k++) F[f][k] = u[k];
-    const float depth = RADD(dot3_rn(u, P[f == 4 ? 3 : (f ? f - 1 : 0)]), extent(u));
+    const float depth = RADD(dot3_rn(u, P[f == 4 ? 3 : (f ? f - 1 : 0)]), hf_box_extent(A, sz, u));
     if (!(depth > 0.f)) return false;
     if (depth < best) take(depth, u, 1.f, HF_FACE, 0, 0);
   }
@@ -3297,7 +3333,7 @@ __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, cons
       for (int k = 0; k < 3; k++) u[k] = RMUL(u[k], il);
       float hi = -3.4e38f, lo = 3.4e38f;
       for (int p = 0; p < 6; p++) { const float x = dot3_rn(u, P[p]); hi = fmaxf(hi, x); lo = fminf(lo, x); }
-      const float x = dot3_rn(u, p0), ex = extent(u), dh = RADD(hi, ex), dl = RSUB(ex, lo);
+      const float x = dot3_rn(u, p0), ex = hf_box_extent(A, sz, u), dh = RADD(hi, ex), dl = RSUB(ex, lo);
       if (!(dh > 0.f && dl > 0.f)) return false;
       if (x >= hi - support && dh < best - tie) take(dh, u, 1.f, HF_EDGE + j, j, i);
       if (x <= lo + support && dl < best - tie) take(dl, u, -1.f, HF_EDGE + j, j, i);
@@ -3305,17 +3341,6 @@ __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, cons
   }
   // The contact: a point q of the box whose prism point q + best n is on the prism.
   float q[3];
-  auto touches = [&]() {
-    for (int i = 0; i < 3; i++)
-      if (fabsf(dot3_rn(A[i], q)) > sz[i] + support) return false;
-    for (int f = 0; f < 5; f++) {
-      const float* p0 = P[f == 4 ? 3 : (f ? f - 1 : 0)];
-      const float x[3] = {RFMA(best, n[0], RSUB(q[0], p0[0])), RFMA(best, n[1], RSUB(q[1], p0[1])),
-                          RFMA(best, n[2], RSUB(q[2], p0[2]))};
-      if (dot3_rn(F[f], x) > support) return false;
-    }
-    return true;
-  };
   auto vertex = [&](int p) {  // against the prism's vertex p
     for (int k = 0; k < 3; k++) q[k] = RFMS(best, n[k], P[p][k]);
   };
@@ -3325,6 +3350,7 @@ __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, cons
       if (i != skip)
         for (int k = 0; k < 3; k++) q[k] = RFMA(c >> i & 1 ? sz[i] : -sz[i], A[i][k], q[k]);
   };
+  bool meet = true;  // edges: the two are not parallel
   auto edges = [&](int j, int i, int c) {  // where the box's edge along axis i at corner c crosses the prism's edge j
     const float *p0 = P[ev[j][0]], *p1 = P[ev[j][1]];
     float e[3], g[3], w[3];
@@ -3332,17 +3358,16 @@ __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, cons
     for (int k = 0; k < 3; k++) { e[k] = RSUB(p1[k], p0[k]); w[k] = RSUB(p0[k], q[k]); }
     cross_rn(e, n, g);
     const float d = dot3_rn(A[i], g);
-    if (RMUL(d, d) <= RMUL(1e-8f, dot3_rn(e, e))) return false;  // parallel
-    const float t = dot3_rn(w, g) / d;
+    meet = RMUL(d, d) > RMUL(1e-8f, dot3_rn(e, e));
+    const float t = meet ? dot3_rn(w, g) / d : 0.f;
     for (int k = 0; k < 3; k++) q[k] = RFMA(t, A[i][k], q[k]);
-    return true;
   };
   int low = 0;  // the box's lowest corner along n
   for (int i = 0; i < 3; i++) low |= (dot3_rn(n, A[i]) <= 0.f) << i;
   if (type == HF_BOX) vertex(ip);
   else if (type == HF_FACE) corner(low, -1);
   else edges(ip, ib, low);
-  if (!touches()) {
+  if (!hf_box_touches(P, F, A, sz, n, best, q, support)) {
     // a face or edge of the box parallel to one of the prism's: their other points are as deep; take one on both
     const int type0 = type, ip0 = ip, ib0 = ib;
     bool found = false;
@@ -3351,14 +3376,15 @@ __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, cons
         for (int e = 0; e < 9 * 12 && !found; e++) {
           ip = e / 12; ib = e % 3; type = HF_EDGE + ip;
           const int c = e / 3 % 4;  // the signs of the two other axes
-          found = edges(ip, ib, (c >> 1) << (ib + 2) % 3 | (c & 1) << (ib + 1) % 3) && touches();
+          edges(ip, ib, (c >> 1) << (ib + 2) % 3 | (c & 1) << (ib + 1) % 3);
+          found = meet && hf_box_touches(P, F, A, sz, n, best, q, support);
         }
       } else if ((type0 == HF_FACE) == (stage == 0)) {
         type = HF_FACE;
-        for (int c = 0; c < 8 && !found; c++) { corner(c, -1); found = touches(); }
+        for (int c = 0; c < 8 && !found; c++) { corner(c, -1); found = hf_box_touches(P, F, A, sz, n, best, q, support); }
       } else {
         type = HF_BOX;
-        for (int p = 0; p < 6 && !found; p++) { ip = p; vertex(p); found = touches(); }
+        for (int p = 0; p < 6 && !found; p++) { ip = p; vertex(p); found = hf_box_touches(P, F, A, sz, n, best, q, support); }
       }
     }
     if (!found) {  // (rounding)

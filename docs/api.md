@@ -29,7 +29,8 @@ info = jax_ffi.init(model_dir=None, model=None, foot_pairs=None, terrain=None, c
 Loads (or builds) the library for a model and registers the FFI targets. Idempotent, and called implicitly by every
 traced call. A process can load several libraries (other models or build options): `init` makes the library it loads
 the current one, which every other function uses, and `select(info["key"])` switches back to one already loaded. The
-FFI calls are bound to their library when they are traced, so select a library before tracing its calls.
+FFI calls are bound to their library when they are traced, so select a library before tracing its calls;
+`make_step`'s function stays with the library it was made for, its VJP included.
 
 - `model` / `foot_pairs`: an `MjModel` and the indices of the contact pairs that take the per-world `friction` input.
   Without `model`, the bundled fixtures (`model_dir`, default `$DK_FIXTURES`, else `fixtures/mjlab` of the checkout,
@@ -157,8 +158,7 @@ outputs are unchanged. `cone_mu=0`, `impulse_clip=None` (the defaults) give the 
 | `impulse_clip` | None | per contact and substep, where the impulse h\|F\| (N s) exceeds the value, that contact's explicit partials are scaled by `impulse_clip / I` |
 
 They compose with per-world parameters (`init(params=..., contact_surrogate=True)`). Limits: pyramidal cones only
-(elliptic raises `ValueError`), forest engine only; joint-limit, equality and tendon rows stay exact. A second `init`
-with another `contact_surrogate` value raises `RuntimeError`.
+(elliptic raises `ValueError`), forest engine only; joint-limit, equality and tendon rows stay exact.
 
 ## Softened adjoint (forest engine, JAX; experimental)
 
@@ -196,8 +196,9 @@ band is 0 are hard and give the softness no gradient, so train it from a positiv
 
 `max_geom_pairs` and `max_contact_points` cull the contacts that take precontact rows as MJX does; these contacts' points
 and frames are always constant. Limits: pyramidal cones; up to 64 dofs and bodies; not with foot pairs, actuator models,
-noslip, or tendon limits and friction loss; no precontact rows on a terrain build. The clip runs the substeps one launch
-at a time, as its median needs every world's. Check:
+noslip, muscles and other general actuators, tendon limits and friction loss, or the per-world parameters
+`dof_frictionloss`, `frictionloss_*`, `object_size` and `invweight0="per_world"`; no precontact rows on a terrain
+build. The clip runs the substeps one launch at a time, as its median needs every world's. Check:
 `scripts/forest/soft_adjoint_check.py`.
 
 ## Kinematics outputs

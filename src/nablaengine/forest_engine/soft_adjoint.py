@@ -8,7 +8,7 @@ takes the place of the hard one and its slope K = -df/dy that of the zone's cons
   H lambda = a* bar,   H = M + J' K J,   P = the partials of lambda' (M a* - J' f(y))
 
 The tape has the factor of the hard H = M + J' Z D J (Z: the zone bits); adj_soft_hessian multiplies it out, adds
-J' (K - Z D) J of the softened rows and factors the sum.
+J' (K - Z D) J of the softened rows and factors the sum. A world without softened rows keeps the tape's factor.
 
 The softened force is that of MJX's opt.*_softness (diff-mjx mjx/_src/solver.py, MuJoCo Warp _src/constraint_adjoint.py),
 softjax's c1 relu S over a band tau, the softness times a length scale held constant:
@@ -358,15 +358,15 @@ __device__ __forceinline__ void soft_total(Adj& s, const float* g, int lane) {
 DEVICE_ANCHOR = surrogate.PARAM_ANCHOR
 DECL = (surrogate.DECL_ANCHOR,
         "struct SoftReplay;  // (soft_adjoint)\n"
-        "__device__ __noinline__ void adj_soft_hessian(Adj& s, const SoftReplay* geo, int lane);\n"
+        "__device__ __noinline__ bool adj_soft_hessian(Adj& s, const SoftReplay* geo, int lane);\n"
         + surrogate.DECL_ANCHOR)
 
 SOLVE = (surrogate.SOLVE,
          "  for (int e = lane; e < NTRI; e += 32) s.L[e] = __ldcs(rec + OFF_LH + e);\n"
          "  for (int i = lane; i < NV; i += 32) s.lam[i] = s.abar[i];\n"
          "  __syncwarp();\n"
-         "  adj_soft_hessian(s, geo, lane);  // (soft_adjoint)\n"
-         "  SOFT_CHOL(s.L, s.L, s.lam, lane, s.scb);\n}\n")
+         "  if (UNIFORM(adj_soft_hessian(s, geo, lane))) SOFT_CHOL(s.L, s.L, s.lam, lane, s.scb);  // (soft_adjoint)\n"
+         "  else tri_solve_packed(s.L, s.lam, lane);\n}\n")
 
 REPLAY = r"""
 #if SOFT_FACES
@@ -383,7 +383,7 @@ __device__ __forceinline__ void soft_face(const float* t, CyRec& rec) {
 }
 #endif
 // the replay of a contact of the tape on its lane, for adj_soft_hessian and adj_contacts: a mesh pair's is a search
-struct SoftReplay { int br; float d, p[3], fr[9], nu; @REC@ };
+struct SoftReplay { int br; float d, p[3], fr[9], nu; @MEMBERS@ };
 #define SOFT_BATCHES ((MAXCON + 31) / 32)
 __device__ __noinline__ void soft_replay(Adj& s, SoftReplay* geo, int lane) {
   LANE_BOUND(lane);
@@ -447,12 +447,13 @@ __device__ __forceinline__ void soft_block(const Adj& s, int pair, const float* 
       G[q++] = T[0][i] * BT[0][j] + T[1][i] * BT[1][j] + T[2][i] * BT[2][j] + T[3][i] * BT[3][j];
 }
 
-// s.L holds the factor of the hard Hessian on entry and the softened Hessian on return; s.flk, s.lmk, s.lmf: the dof
-// rows' slopes and forces for adj_limits
-__device__ __noinline__ void adj_soft_hessian(Adj& s, const SoftReplay* geo, int lane) {
+// s.L holds the factor of the hard Hessian on entry and the softened Hessian on return; false: no row can be softened, it
+// still holds the factor. s.flk, s.lmk, s.lmf: the dof rows' slopes and forces for adj_limits
+__device__ __noinline__ bool adj_soft_hessian(Adj& s, const SoftReplay* geo, int lane) {
   LANE_BOUND(lane);
   const unsigned below = (1u << lane) - 1u;
-  for (int i = NV - 1; i >= 0; i--) {  // H = L L' in place: row i from the rows <= i of L
+  const bool soft = UNIFORM(s.sf.slip > 0.f || s.sf.lift > 0.f || s.sf.limit > 0.f || s.sf.floss > 0.f || s.npre > 0);
+  for (int i = soft ? NV - 1 : -1; i >= 0; i--) {  // H = L L' in place: row i from the rows <= i of L
     float h[SOFT_NH];
     for (int t = 0; t < SOFT_NH; t++) {
       const int j = lane + 32 * t;
@@ -487,7 +488,9 @@ __device__ __noinline__ void adj_soft_hessian(Adj& s, const SoftReplay* geo, int
     }
     nl += __popc(bal);
   }
-  __syncwarp();  // the contacts, with adj_contacts' rows and selection
+  __syncwarp();
+  if (!soft) return false;
+  // the contacts, with adj_contacts' rows and selection
   const int ncon = uniform_int(s.hdr & 255, 8), ntot = ncon + uniform_int(s.npre, 8);
   const int nlim = ((unsigned)s.hdr >> 18) & 63;
   bool slide[SOFT_NH];  // the lane's dofs: translations along axis, or rotations about it
@@ -597,6 +600,7 @@ __device__ __noinline__ void adj_soft_hessian(Adj& s, const SoftReplay* geo, int
     }
   }
   __syncwarp();
+  return true;
 }
 """
 HESSIAN_ANCHOR = surrogate.HESSIAN_ANCHOR
@@ -682,7 +686,7 @@ CONTACT_LOOP = (
      "_contact_any_active)\n",
      "    if (c >= ncon && c < ntot) {  // (soft_adjoint)\n"
      "      cb = adj_separated_contact(s, s.pre + SOFT_HEAD_WORDS + SOFT_ROW_WORDS * (c - ncon), cw);\n"
-     "    } else if (use) {  // (soft_adjoint: a contact without a quadratic row can have a slope)\n"),
+     "    } else if (use && r0x < NEFC) {  // (soft_adjoint: a contact without a quadratic row can have a slope)\n"),
     ("    const unsigned skip = __ballot_sync(0xffffffffu, on && !use)",
      "    if (s.clip && c < ntot)  // (grad_clip)\n"
      "      clip_store(s, c, c < ncon ? pair : (int)__float_as_uint(s.pre[SOFT_HEAD_WORDS + SOFT_ROW_WORDS * (c - ncon)]),\n"
@@ -750,14 +754,16 @@ def _function(src, head):
 
 
 def _share_replay(contact_one, faces):
-    """(adj_contact_one with the replay it is given, soft_replay's lines of the same replay, whether it has a CyRec)."""
+    """(adj_contact_one with the replay it is given, soft_replay's lines of the same replay, SoftReplay's members for the
+    call's own outputs)."""
     call = _find(r"^  const int br = (adj_pair_geom[^\n]*;)\n", contact_one, "adj_contact_one's replay")
     margin = re.findall(r"^  d = RSUB\(d, PMARGIN\(pair\)\);[^\n]*\n", contact_one, flags=re.M)
-    rec = "&crec" in call
-    fill = ["o.rec.kind = -1;"] if rec else []
+    rec, vertex = "&crec" in call, "&mvid" in call  # (cylccd's record; model_hooks.ADJ_MESH's plane-mesh vertex)
+    fill = ["o.rec.kind = -1;"] * rec + ["o.mvid = -1;"] * vertex
     if faces:
         fill.append("if (s.pre) soft_face(s.pre + SOFT_FACES + SOFT_FACE_WORDS * c, o.rec);")
-    fill.append("o.br = " + call.replace("&d, p, fr, &nu", "&o.d, o.p, o.fr, &o.nu").replace("&crec", "&o.rec"))
+    fill.append("o.br = " + call.replace("&d, p, fr, &nu", "&o.d, o.p, o.fr, &o.nu").replace("&crec", "&o.rec")
+                .replace("&mvid", "&o.mvid"))
     if margin:
         fill.append("o.d = RSUB(o.d, PMARGIN(pair));")
         contact_one = _rep(contact_one, margin[0], "")
@@ -765,13 +771,14 @@ def _share_replay(contact_one, faces):
     contact_one = _rep(contact_one, "  float d, p[3], fr[9], nu;\n",
                        "  const float d = rp.d, *p = rp.p, *fr = rp.fr, nu = rp.nu;\n")
     contact_one = _rep(contact_one, f"  const int br = {call}\n",
-                       "  const int br = rp.br;\n" + ("  crec = rp.rec;\n" if rec else ""))
-    return contact_one, "\n".join("    " + x for x in fill), rec
+                       "  const int br = rp.br;\n" + "  crec = rp.rec;\n" * rec + "  mvid = rp.mvid;\n" * vertex)
+    return contact_one, "\n".join("    " + x for x in fill), "CyRec rec; " * rec + "int mvid;" * vertex
 
 
-def check(m):
-    """ValueError for a model whose rows this module does not soften."""
+def check(m, params=None):
+    """ValueError for a model or per-world parameters (nablaengine.params) that this module does not take."""
     import mujoco
+    from nablaengine.forest_engine import muscle
     if int(m.opt.cone) == int(mujoco.mjtCone.mjCONE_ELLIPTIC):
         raise ValueError("soft_adjoint: the pyramidal friction cone only (the model has opt.cone = elliptic)")
     if m.nv > 64 or m.nbody > 64:
@@ -780,6 +787,11 @@ def check(m):
         raise ValueError("soft_adjoint: not with noslip (opt.noslip_iterations > 0)")
     if m.ntendon and (any(m.tendon_limited) or any(m.tendon_frictionloss)):
         raise ValueError("soft_adjoint: not with tendon limits or tendon friction loss")
+    if muscle.applies(m):
+        raise ValueError("soft_adjoint: not with muscles, activation states and other general actuators")
+    refused = ("dof_frictionloss", "frictionloss_solref", "frictionloss_solimp", "object_size")
+    if params and (params.invweight0 != "model" or set(refused) & set(params.fields)):
+        raise ValueError(f"soft_adjoint: not with the per-world parameters {', '.join(refused)} and invweight0='per_world'")
 
 
 def apply(unit, maxcon, faces=0):
@@ -796,13 +808,13 @@ def apply(unit, maxcon, faces=0):
     call = _find(r"adj_contact_one\(s, c, [^()\n]*\)", contacts, "adj_contacts' call of adj_contact_one")
     used = _find(r"^      if \(zone(?: && dr != ADJ_NO_REPLAY)?\) cb = ", contacts, "adj_contacts' use of a contact")
     one = _function(unit, "float adj_contact_one(Adj& s, int c, int pair")
-    new_one, replay, rec = _share_replay(one, faces)
+    new_one, replay, members = _share_replay(one, faces)
     substep = _function(unit, "void adj_substep(Adj& s, const float* rec")
     floss = FLOSS[0] in unit
     words = (f"#define SOFT_MAXPRE {maxcon}\n#define SOFT_HEAD_WORDS {HEAD_WORDS}\n#define SOFT_ROW_WORDS {ROW_WORDS}\n"
              f"#define SOFT_TABLE_WORDS {table_words(maxcon, faces)}\n#define SOFT_FACE_WORDS {FACE_WORDS}\n"
              f"#define SOFT_FACES {table_words(maxcon) if faces else 0}  // the EPA faces' offset (0: none)\n")
-    shared = (REPLAY.replace("@REC@", "CyRec rec;" if rec else "").replace("@POSES@", poses.rstrip("\n"))
+    shared = (REPLAY.replace("@MEMBERS@", members).replace("@POSES@", poses.rstrip("\n"))
               .replace("@USE@", use).replace("@REPLAY@", replay))
     hessian = (HESSIAN.replace("@FLOSS@", FLOSS_HESSIAN if floss else "").replace("@LIMIT_ROW@", limit_row)
                .replace("@ROW0@", row0).replace("@USE@", use))

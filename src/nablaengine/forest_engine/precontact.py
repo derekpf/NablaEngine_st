@@ -145,7 +145,7 @@ __device__ int pre_culled(PreS& s, const float* con, int n, int lane) {
     const unsigned e = c < PRE_CULLED ? __float_as_uint(con[c]) : TAPE_CON_NONE;
     const int pair = e & 0xFFFFu;
     bool add = e != TAPE_CON_NONE;
-    if (UNIFORM(!add)) break;
+    if (__all_sync(0xffffffffu, !add)) break;
     if (add) add = c_gtype[PG1(pair)] >= 3 && !(c && (__float_as_uint(con[c - 1]) & 0xFFFFu) == (unsigned)pair);
     for (int i = 0; add && i < n; i++) add = s.cand[i] != pair;
     const unsigned b = __ballot_sync(0xffffffffu, add);

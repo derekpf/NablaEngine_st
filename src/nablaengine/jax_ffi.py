@@ -276,7 +276,7 @@ __global__ void k_diag_read(unsigned* out, int reset) {  // (NDIAG, 2) low / hig
 }
 static unsigned diag_grid(long long nw) { long long g = (nw + 255) / 256; return (unsigned)(g < 1 ? 1 : g > 160 ? 160 : g); }
 
-static std::vector<float> g_consts;  // the packed model constants (dk_set_constants, once per process)
+static std::vector<float> g_consts;  // the packed model constants (dk_set_constants, once per loaded library)
 static std::mutex g_mu;
 static bool g_ready[MAX_DEVICES];  // per device: constants uploaded and shared-memory limits set in every unit
 static long long g_slot_B[NSLOT];  // the batch size of each last-forward slot > 0 (0: free); under g_mu
@@ -758,6 +758,27 @@ def _use(state):
     _STATE = state
 
 
+def _loaded(key):
+    """The state of the loaded library of key (init's info["key"])."""
+    for st in _LIBS.values():
+        if st["info"]["key"] == key:
+            return st
+    raise KeyError(f"nablaengine.jax_ffi: no library {key!r} loaded in this process")
+
+
+def _bound(key, fn):
+    """fn, run with the loaded library of key as the current one."""
+    @functools.wraps(fn)
+    def call(*args):
+        before = _STATE
+        _use(_loaded(key))
+        try:
+            return fn(*args)
+        finally:
+            _use(before)
+    return call
+
+
 def select(key):
     """Make the loaded library of key (init's info["key"]) the current one, the one every other function (step,
     forward, backward, set_terrain, diagnostics, ...) uses from then on; returns its info. A process may load
@@ -765,11 +786,8 @@ def select(key):
     uses more than one selects each before tracing its calls (the FFI calls are bound to their library when
     traced)."""
     with _LOCK:
-        for st in _LIBS.values():
-            if st["info"]["key"] == key:
-                _use(st)
-                return st["info"]
-    raise KeyError(f"nablaengine.jax_ffi: no library {key!r} loaded in this process")
+        _use(_loaded(key))
+        return _STATE["info"]
 
 
 def _com_words():
@@ -1650,8 +1668,10 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
         fwd_flags, adj_flags, split = plan["arch_flags"]["forward"], plan["arch_flags"]["adjoint"], plan["split"]
         fwd_defines = plan["forward_defines"]
         chash = hashlib.sha256(consts.tobytes()).hexdigest()
-        # the build's identity: the model constants and every option that makes another library
-        ident = json.dumps([chash, terrain.key() if terrain else None, params.key() if params else None, mkey, akey,
+        text = hashlib.sha256(json.dumps([units, defines, unit_arch], sort_keys=True).encode()).hexdigest()
+        # the library's identity: its text (which has model and environment options of its own), the model constants and
+        # the options that info describes
+        ident = json.dumps([text, chash, terrain.key() if terrain else None, params.key() if params else None, mkey, akey,
                             con_words(m, contact_forces), contact_info(m, cspec), bool(contact_surrogate),
                             bool(contact_grad), bool(capacity_diag), list(nsp) if nsp is not None else None,
                             [mc, nefc], list(g1_step.clamp_implicit()) if hasattr(g1_step, "clamp_implicit") else None,
@@ -2229,8 +2249,9 @@ def _backward_act(lib, tape, friction, com, g_qpos, g_qvel, substeps, clamp_kv, 
 def make_step(iterations=ITERATIONS, substeps=SUBSTEPS, clamp_kv=CLAMP_KV, normal=NORMAL, clamp_soft=None,
               grad_decay=GRAD_DECAY, kinematics=False, contacts=False, cone_mu=0.0, impulse_clip=None):
     """step(qpos, qvel, warm, ctrl, friction, com) -> (qpos', qvel', warm') with these static options, a
-    jax.custom_vjp function (one per option set, so jit caches stay valid: the options are normalized first, so every
-    spelling of a set gives the same function). kinematics=True: -> (qpos', qvel', warm', qpos_n, xpos, xquat,
+    jax.custom_vjp function (one per option set and library, so jit caches stay valid: the options are normalized first,
+    so every spelling of a set gives the same function). It keeps to the library that is current here, also for its VJP,
+    after another one is selected. kinematics=True: -> (qpos', qvel', warm', qpos_n, xpos, xquat,
     cvel, subtree_com), the output state's kinematics in the same call and the same VJP. cone_mu, impulse_clip: the
     contact-gradient surrogates of the backward (backward(); a contact_surrogate build)."""
     if (int(clamp_kv), int(normal)) not in VARIANTS:
@@ -2244,20 +2265,19 @@ def make_step(iterations=ITERATIONS, substeps=SUBSTEPS, clamp_kv=CLAMP_KV, norma
         if int(clamp_kv) == 2:
             raise ValueError("nablaengine.jax_ffi: the BAM servo model's adjoint takes clamp_kv 0 or 1 (the same "
                              "there: its servo force has no kv), not the soft clamp 2")
-        return _make_step_act(int(iterations), int(substeps), int(clamp_kv), int(normal), gd, bool(contacts))
+        return _make_step_act(init()["key"], int(iterations), int(substeps), int(clamp_kv), int(normal), gd, bool(contacts))
     sur = _sur(cone_mu, impulse_clip)
     _sur_lib(init(), sur)
-    return _make_step(int(iterations), int(substeps), int(clamp_kv), int(normal), _soft(clamp_kv, clamp_soft), gd,
-                      bool(kinematics), bool(contacts), *(sur if sur is not None else ()))
+    return _make_step(init()["key"], int(iterations), int(substeps), int(clamp_kv), int(normal),
+                      _soft(clamp_kv, clamp_soft), gd, bool(kinematics), bool(contacts), *(sur if sur is not None else ()))
 
 
 @functools.lru_cache(maxsize=None)
-def _make_step_act(iterations, substeps, clamp_kv, normal, grad_decay, con=False):
+def _make_step_act(lib, iterations, substeps, clamp_kv, normal, grad_decay, con=False):
     import jax
     import jax.numpy as jnp
     gd = np.float32(grad_decay)
 
-    @jax.custom_vjp
     def step_fn(qpos, qvel, warm, ctrl, friction, com, act):
         r = forward(qpos, qvel, warm, ctrl, friction, com, iterations=iterations, substeps=substeps, contacts=con,
                     act=act)
@@ -2279,19 +2299,19 @@ def _make_step_act(iterations, substeps, clamp_kv, normal, grad_decay, con=False
             dq, dv, da = dq * gd, dv * gd, da * gd
         return dq, dv, jnp.zeros_like(dv), du, jnp.zeros_like(friction), jnp.zeros_like(com), da
 
-    step_fn.defvjp(step_fwd, step_bwd)
-    return step_fn
+    step = jax.custom_vjp(_bound(lib, step_fn))
+    step.defvjp(_bound(lib, step_fwd), _bound(lib, step_bwd))
+    return step
 
 
 @functools.lru_cache(maxsize=None)
-def _make_step(iterations, substeps, clamp_kv, normal, clamp_soft, grad_decay, kin=False, con=False, cone_mu=0.0,
+def _make_step(lib, iterations, substeps, clamp_kv, normal, clamp_soft, grad_decay, kin=False, con=False, cone_mu=0.0,
                impulse_clip=None):
     import jax
     import jax.numpy as jnp
     soft = clamp_soft is not None
     gd = np.float32(grad_decay)
 
-    @jax.custom_vjp
     def step_fn(qpos, qvel, warm, ctrl, friction, com):
         r = forward(qpos, qvel, warm, ctrl, friction, com, iterations=iterations, substeps=substeps, kinematics=kin,
                     contacts=con)
@@ -2310,7 +2330,7 @@ def _make_step(iterations, substeps, clamp_kv, normal, clamp_soft, grad_decay, k
         res = (checkpoint_name(r[4], TAPE_NAME), friction, com) + (outs[:2] if kin else ()) + ((ctrl,) if soft else ())
         return outs, res
 
-    cgrad = con and bool(_STATE["info"].get("contact_grad"))
+    cgrad = con and bool(_loaded(lib)["info"].get("contact_grad"))
 
     def step_bwd(res, cot):
         tp, friction, com = res[:3]
@@ -2334,8 +2354,9 @@ def _make_step(iterations, substeps, clamp_kv, normal, clamp_soft, grad_decay, k
             gcom = gcom.at[:, com.shape[1] - npw - nom:com.shape[1] - npw].set(r[-1])
         return dq, dv, jnp.zeros_like(dv), du, gfr, gcom
 
-    step_fn.defvjp(step_fwd, step_bwd)
-    return step_fn
+    step = jax.custom_vjp(_bound(lib, step_fn))
+    step.defvjp(_bound(lib, step_fwd), _bound(lib, step_bwd))
+    return step
 
 
 def step(qpos, qvel, warm, ctrl, friction, com, *, iterations=ITERATIONS, substeps=SUBSTEPS, clamp_kv=CLAMP_KV,
@@ -2489,41 +2510,40 @@ def set_overflow_warnings(enabled):
 
 def _exit_report():
     try:
-        if _OVERFLOW_WARN[0] and _STATE and STATS.get("loads"):
+        for st in _LIBS.values() if _OVERFLOW_WARN[0] else ():
+            _use(st)
             read_diagnostics(reset=False)
     except Exception:
         pass
 
 
-@functools.lru_cache(maxsize=2)
-def _diag_fn(reset):
+@functools.lru_cache(maxsize=None)
+def _diag_fn(lib, reset):
     import jax
-    return jax.jit(lambda: diagnostics(reset=reset))
+    return jax.jit(_bound(lib, lambda: diagnostics(reset=reset)))
 
 
 def read_diagnostics(reset=True):
-    """{name: int} of the counters of the default device since the last reset (host sync; call outside jit, after the work to count)."""
-    init()
-    return decode_diagnostics(_diag_fn(bool(reset))())
+    """{name: int} of the current library's counters of the default device since the last reset (host sync; call outside jit, after the work to count)."""
+    return decode_diagnostics(_diag_fn(init()["key"], bool(reset))())
 
 
-@functools.lru_cache(maxsize=1)
-def _last_fn():
+@functools.lru_cache(maxsize=None)
+def _last_fn(lib):
     import jax
     import jax.numpy as jnp
-    return jax.jit(lambda: jax.ffi.ffi_call(_STATE["targets"]["last"], jax.ShapeDtypeStruct((NSLOT, len(LAST)),
-                                                                                             jnp.uint32),
-                                            has_side_effect=True)())
+    return jax.jit(jax.ffi.ffi_call(_loaded(lib)["targets"]["last"], jax.ShapeDtypeStruct((NSLOT, len(LAST)), jnp.uint32),
+                                    has_side_effect=True))
 
 
 def last_forward(nworld=None):
-    """{LAST name: int} of the last forward call (dk_step or dk_step_fwd) on the device with batch size nworld (None:
+    """{LAST name: int} of the current library's last forward call (dk_step or dk_step_fwd) on the device with batch size nworld (None:
     of any batch size); zeros before the first such call. A read on the GPU's stream after the work already
     dispatched (host sync; call outside jit), without reset."""
-    init()
+    lib = init()["key"]
     slots = np.zeros(NSLOT, np.int64)
     _STATE["lib"].dk_last_slots(ctypes.c_void_p(slots.ctypes.data))
-    rec = np.asarray(_last_fn()())
+    rec = np.asarray(_last_fn(lib)())
     if nworld is None:
         s = 0
     else:

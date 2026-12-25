@@ -22,6 +22,7 @@ precontact solimp are inputs, which can be traced, trained and differ between wo
 forest_engine.soft_adjoint, the separated contacts' in forest_engine.precontact. The adjoint is a library of its own next
 to jax_ffi's, which stays as it is.
 """
+import collections
 import ctypes
 import re
 
@@ -30,6 +31,7 @@ import numpy as np
 VARIANT = (1, 3)  # the adjoint's (clamp_kv, normal), jax_ffi's defaults
 PREFIX = "libdk_soft"
 PRE_UNIT = "precontact.cu"
+_BUILT = collections.Counter()  # the SoftAdjoints of each library in this process
 
 PRECONTACT = r"""
 #include <cuda_runtime.h>
@@ -186,20 +188,22 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(DkSoftBwd, backward_impl,
 """
 
 
-def library_sources(m, *, params=None, terrain=None, max_contacts=None, max_rows=None, precontact=False,
+def library_sources(m, *, com_body=None, params=None, terrain=None, max_contacts=None, max_rows=None, precontact=False,
                     max_geom_pairs=None, max_contact_points=None, arch=None):
     """({unit: source}, [the packed constants of the adjoint and the precontact unit], {unit: -D options}): jax_ffi's
     VARIANT adjoint unit with forest_engine.soft_adjoint's rows, forest_engine.precontact's unit (with
     precontact) and the FFI unit."""
     from nablaengine import cuda, dist_query, engines, jax_ffi
     from nablaengine.forest_engine import grad_clip, precontact as pre, soft_adjoint
-    soft_adjoint.check(m)
+    soft_adjoint.check(m, params)
     kw = dict(max_contacts=max_contacts, max_rows=max_rows, params=params)
-    base, consts, defines = jax_ffi.library_sources(m, [], forward_unit=True, target=arch, terrain=terrain, **kw)
+    base, consts, defines = jax_ffi.library_sources(m, [], forward_unit=True, target=arch, terrain=terrain,
+                                                    com_body=com_body, **kw)
     tag = jax_ffi._tag(VARIANT)
     adj, ffi, words = f"{tag}.cu", base["dk_ffi.cu"], 0
-    units, consts, defines = {}, [consts], {adj: defines[adj]}
-    if precontact:
+    # (without jax_ffi.latency_mode's warps per world: one here)
+    units, consts, defines = {}, [consts], {adj: [d for d in defines[adj] if not d.startswith("-DDK_ADJ_WARPS=")]}
+    if precontact and m.npair:
         pre.check(m, terrain)
         wide = pre.widened(m)
         engines.prefer_forest(wide)
@@ -246,22 +250,27 @@ class SoftAdjoint:
     """The softened adjoint of the current jax_ffi library's steps (module docstring), built on first use and cached on
     disk as jax_ffi's libraries.
 
-    model, params, terrain, max_contacts, max_rows: those of the current library's jax_ffi.init (the forest engine,
-    without foot pairs and actuator models); its terrain (jax_ffi.set_terrain) is this adjoint's too. precontact: with
-    precontact rows, of any solimp. max_geom_pairs, max_contact_points: MJX's culling of the contacts that take them
-    (forest_engine.precontact; None: none)."""
+    model, params, terrain, max_contacts, max_rows: those of the current library's jax_ffi.init, else a ValueError (the
+    forest engine, without foot pairs and actuator models); its terrain (jax_ffi.set_terrain) is this adjoint's too.
+    precontact: with precontact rows, of any solimp. max_geom_pairs, max_contact_points: MJX's culling of the contacts
+    that take them (forest_engine.precontact; None: none)."""
 
     def __init__(self, model, *, params=None, terrain=None, max_contacts=None, max_rows=None, precontact=False,
                  max_geom_pairs=None, max_contact_points=None):
         import jax
         from nablaengine import cuda, dist_query, jax_ffi
-        info = jax_ffi.init()
+        from nablaengine.params import as_params
+        info, params = jax_ffi.init(), as_params(params)
         if info["engine"] != "forest" or info["foot_pairs"] or info["actuator"]:
             raise ValueError("soft_adjoint: the forest engine's builds without foot pairs and actuator models only")
         units, consts, defines = library_sources(
-            model, params=params, terrain=terrain, max_contacts=max_contacts, max_rows=max_rows,
+            model, com_body=info["com_body"], params=params, terrain=terrain, max_contacts=max_contacts, max_rows=max_rows,
             precontact=precontact, max_geom_pairs=max_geom_pairs, max_contact_points=max_contact_points,
             arch=info["arch"])
+        built = (consts[0].tobytes(), *jax_ffi.capacity(model, terrain, max_contacts, max_rows)[2:],
+                 params.key() if params else None, terrain.key() if terrain else None)
+        if built != (jax_ffi._STATE["consts"].tobytes(), *(info[k] for k in ("maxcon", "nefc", "params", "terrain"))):
+            raise ValueError("soft_adjoint: not the model and build options of the current jax_ffi library")
         flags = cuda.arch_flags(None, info["arch"])
         unit_arch = {n: flags for n in units} if flags != [f"-arch={info['arch']}"] else None
         path, _, key = jax_ffi._build(units, defines, info["arch"], jax.ffi.include_dir(), np.concatenate(consts),
@@ -273,7 +282,9 @@ class SoftAdjoint:
         if terrain is not None:
             dist_query.jax_terrain_hooks(lib, [jax_ffi._tag(VARIANT)], who="nablaengine.soft_adjoint")
         self.info, self.precontact, self._lib = info, precontact, lib
-        self._target = f"dk_soft_bwd_{key[:8]}_{id(self):x}"
+        # (each has a library of its own; names that repeat from run to run, for JAX's compilation cache)
+        _BUILT[key] += 1
+        self._target = f"dk_soft_bwd_{key[:8]}_{_BUILT[key]}"
         jax.ffi.register_ffi_target(self._target, jax.ffi.pycapsule(lib.DkSoftBwd), platform="CUDA")
 
     def backward(self, tape, friction, com, g_qpos, g_qvel, soft, *, substeps, soft_grad=True,

@@ -9,7 +9,8 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 THREAD_REFS = {"CapCap", "EllLs", "CSink", "DSink", "CGeom", "GJKResult", "Polytope", "Simplex", "SupportPoint", "MultiBuf", "f3",
-               "HfCand", "HfCon", "HfEmitAll", "HfEmitOne", "RF", "D1", "DN", "real", "CcdWit", "CyBuf", "CyRec", "Sink"}
+               "HfCand", "HfCon", "HfEmitAll", "HfEmitOne", "RF", "D1", "DN", "real", "CcdWit", "CyBuf", "CyRec", "Sink",
+               "HfEmitNearest"}
 TYPED_PTR_FUNCS = {}
 THREAD_PTR_TYPES = {"real", "RF", "D1", "DN"}
 ANY_SPACE_PTR_TYPES = set()
@@ -298,7 +299,7 @@ def rewrite_functions(dev):
                 if ra:
                     new.append(f"{ra.group(1) or ''}thread {ra.group(2)} (&{ra.group(3)}){ra.group(4)}{default}")
                     continue
-                r = re.fullmatch(r"(const\s+)?(\w+)\s*&\s*(\w+)?", p)
+                r = re.fullmatch(r"(const\s+)?((?:cycd::)?\w+)\s*&\s*(\w+)?", p)
                 if not r:
                     raise ValueError(f"{m.group(4)}: reference parameter not understood: {p}")
                 space = "thread" if r.group(2) in THREAD_REFS else "device" if r.group(2) in DEVICE_REFS else "threadgroup"
@@ -428,6 +429,8 @@ def lambdas_to_macros(text):
         if text[i] != ";":
             raise ValueError(f"lambda {mt.group(2)}: not a statement")
         body = text[mt.end():i - 1]
+        if re.search(r"\breturn\b", body):
+            raise ValueError(f"lambda {mt.group(2)}: a macro cannot return")
         names = [re.findall(r"\w+", prm)[-1] for prm in split_params(mt.group(3))]
         tmp = "".join(f" auto {n}_dkt = ({n}_dk);" for n in names)
         init = "".join(f" auto {n} = {n}_dkt;" for n in names)

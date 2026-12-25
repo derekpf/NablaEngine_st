@@ -153,7 +153,7 @@ def dn_device(ks=(1, 2, 3, 6)):
     expression, the value explicitly rounded once: a routine generated over DN computes in one pass the values and the
     DN_K tangents of DN_K D1 runs, with the branches fixed by the values. The operators are D1's text (constructor
     form), but the tangents are D1's bits only where nvcc contracts them into FMAs alike, which depends on the code
-    around them (g1_engine.cylccd.NT_HEAD). DN_D(x, k): tangent k (k a runtime index)."""
+    around them. DN_D(x, k): tangent k (k a runtime index)."""
     def each(k, f):
         return " ".join(f(f"d{i}") for i in range(k))
     def binop(op, vop, tan):
