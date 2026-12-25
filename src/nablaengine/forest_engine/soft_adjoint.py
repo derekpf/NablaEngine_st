@@ -22,12 +22,16 @@ softjax's c1 relu S over a band tau, the softness times a length scale held cons
 The precontact rows are those of the separated contacts that forest_engine.precontact finds within the precontact solimp's
 width: that solimp's impedance at the separation minus the width, the pair's own solref, and the reference acceleration
 -b J v (nothing of the separation, which would push the contact apart). They enter H and P as the other contacts do.
+
+The softnesses and the precontact solimp are inputs of each world. The softened step's derivative by such a parameter
+theta is lambda' J' df/dtheta at a*, which the adjoint sums over the rows as it goes (Adj::gsoft), where it is asked for.
 """
 import re
 
 from nablaengine.forest_engine import adjoint, grad_clip, surrogate
 
 ROW_WORDS = 12  # a precontact contact's words: pair, impedance position, point, normal, first tangent, unused
+PARAMS = 9  # a world's parameters: the four softnesses (Softening's order), then the precontact solimp
 HEAD_WORDS = 4  # a record's words before them: the count, unused
 
 
@@ -42,7 +46,37 @@ struct Softening {
   float slip, lift, limit, floss;  // MJX's opt.stickslip, liftoff, limit and frictionloss_softness
   float solimp[5];                 // opt.precontact_solimp (width 0: no precontact rows)
   int stop_grad;                   // opt.contact_stop_grad: contact points and frames held constant
+  int grad;                        // whether these parameters' own cotangents are asked for
 };
+#define SOFT_CON 7  // the parameters of the contact rows: slip, lift, solimp
+// a world's parameters (a negative softness counts as 0)
+__device__ __forceinline__ Softening soft_load(const float* p, int stop_grad, int grad) {
+  return {fmaxf(p[0], 0.f), fmaxf(p[1], 0.f), fmaxf(p[2], 0.f), fmaxf(p[3], 0.f), {p[4], p[5], p[6], p[7], p[8]},
+          stop_grad, grad};
+}
+#define SOFT_EPS 1e-15f
+// softjax's c1 relu S and its slope on |x| < 5; below 0, 0, above x, 1
+__device__ __forceinline__ float soft_relu(float x) {
+  const float t = 0.1f * x + 0.5f;
+  return x <= -5.f ? 0.f : x >= 5.f ? x : 10.f * t * t * t * (1.f - 0.5f * t);
+}
+__device__ __forceinline__ float soft_step(float x) {
+  const float t = fminf(fmaxf(0.1f * x + 0.5f, 0.f), 1.f);
+  return t * t * (3.f - 2.f * t);
+}
+__device__ __forceinline__ float soft_step_slope(float x) {
+  const float t = fminf(fmaxf(0.1f * x + 0.5f, 0.f), 1.f);
+  return 0.6f * t * (1.f - t);
+}
+// S(u) - u S'(u): the derivative of tau S(y / tau) by tau, u = y / tau
+__device__ __forceinline__ float soft_tau_slope(float u) {
+  const float t = fminf(fmaxf(0.1f * u + 0.5f, 0.f), 1.f), w = t * (1.f - t);
+  return 15.f * w * w;
+}
+// the length scale of a limit or contact row's band
+__device__ __forceinline__ float soft_scale(float k, float imp, float width) {
+  return fmaxf(k * imp * fmaxf(width, SOFT_EPS), SOFT_EPS);
+}
 #if NV <= 32  // the softened Hessian's solve (one call: chol_solve_reg's unrolled code does not pay)
 #define SOFT_CHOL chol_solve_small
 #else
@@ -53,6 +87,7 @@ STRUCT_ANCHOR = "struct Adj {\n"
 
 FIELDS = r"""
   Softening sf;
+  float gsoft[SOFT_PARAMS];  // the cotangents of sf's parameters, summed over the substeps
   const float* pre;  // the substep's precontact table (forest_engine.precontact), its count
   int npre;
   float flk[NV], lmk[NV], lmf[NV];  // the friction loss rows' slope, the limit rows' slope and -force, per dof
@@ -68,26 +103,9 @@ typedef unsigned long long BodyMask;
 typedef unsigned BodyMask;
 #define BODY_FFS(m) __ffs((int)(m))
 #endif
-#define SOFT_EPS 1e-15f
 #define SOFT_ROWS (HAS_CONDIM4 ? 6 : 4)
-
-// softjax's c1 relu S and its slope on |x| < 5; below 0, 0, above x, 1
-__device__ __forceinline__ float soft_relu(float x) {
-  const float t = 0.1f * x + 0.5f;
-  return x <= -5.f ? 0.f : x >= 5.f ? x : 10.f * t * t * t * (1.f - 0.5f * t);
-}
-__device__ __forceinline__ float soft_step(float x) {
-  const float t = fminf(fmaxf(0.1f * x + 0.5f, 0.f), 1.f);
-  return t * t * (3.f - 2.f * t);
-}
-__device__ __forceinline__ float soft_step_slope(float x) {
-  const float t = fminf(fmaxf(0.1f * x + 0.5f, 0.f), 1.f);
-  return 0.6f * t * (1.f - t);
-}
-// the length scale of a limit or contact row's band
-__device__ __forceinline__ float soft_scale(float k, float imp, float width) {
-  return fmaxf(k * imp * fmaxf(width, SOFT_EPS), SOFT_EPS);
-}
+// a contact's rows e < nr, unrolled: the rows' arrays are registers, not stack
+#define SOFT_EACH_ROW(e, nr) _Pragma("unroll") for (int e = 0; e < SOFT_ROWS; e++) if (e < (nr))
 
 // one contact's row parameters: D, dD (its derivative by the impedance position), the reference acceleration -b J v - g
 // with gd = dg / d position, the band's length scale
@@ -97,11 +115,33 @@ __device__ __forceinline__ SoftImp soft_touching(int pair, float mu, float d) {
   adj_row_impedance(PSOLREF(pair), PSOLIMP(pair), d, contact_invw(pair, mu), r);
   return {r[4], r[5], r[1], r[0] * r[2] * d, r[0] * (r[2] + r[3] * d), soft_scale(r[0], r[2], PSOLIMP(pair)[2])};
 }
-__device__ __forceinline__ SoftImp soft_separated(const Softening& sf, int pair, float mu, float pos) {
-  float own[6], r[6];
-  adj_row_impedance(PSOLREF(pair), PSOLIMP(pair), pos, contact_invw(pair, mu), own);
-  adj_row_impedance(PSOLREF(pair), sf.solimp, pos, contact_invw(pair, mu), r);
-  return {r[4], r[5], own[1], 0.f, 0.f, soft_scale(own[0], r[2], sf.solimp[2])};
+// a solimp's impedance curve at pos, imp = dmin + y (dmax - dmin), of any power p: y = u or 1 - u (yc = 1 - y) at or
+// beyond x = mid, x = |pos| / width, with u = v e, e = r^(p - 1). (Not adj_row_impedance: the model's rows can share one
+// power, that function's constant.)
+struct SoftCurve { float dmin, dmax, mid, width, p, x, r, e, u, y, yc, span; bool lo; };
+__device__ __noinline__ float soft_pow(float r, float q) { return powf(r, q); }
+__device__ __forceinline__ SoftCurve soft_curve(const float* solimp, float pos) {
+  const auto clamped = [](float v) { return fminf(fmaxf(v, 1e-4f), 0.9999f); };
+  SoftCurve c;
+  c.dmin = clamped(solimp[0]); c.dmax = clamped(solimp[1]); c.mid = clamped(solimp[3]);
+  c.width = fmaxf(solimp[2], SOFT_EPS); c.p = fmaxf(solimp[4], 1.f); c.x = fminf(fabsf(pos) / c.width, 1.f);
+  c.lo = c.x <= c.mid;
+  const float v = c.lo ? c.x : 1.f - c.x;
+  c.r = v / (c.lo ? c.mid : 1.f - c.mid);
+  c.e = c.p == 1.f ? 1.f : c.p == 2.f ? c.r : soft_pow(c.r, c.p - 1.f);
+  c.u = v * c.e;
+  const bool flat = c.dmax < c.dmin;  // (kbimp: dmax)
+  c.yc = flat ? 0.f : c.lo ? 1.f - c.u : c.u; c.y = flat ? 1.f : c.lo ? c.u : 1.f - c.u;
+  c.span = fmaxf(c.dmax - c.dmin, 0.f);
+  return c;
+}
+// a precontact row: the pair's own k and b with the precontact solimp's impedance at pos <= 0
+__device__ __forceinline__ SoftImp soft_separated(int pair, float mu, const SoftCurve& c) {
+  float k, b, own, D, dD;
+  kbimp(PSOLREF(pair), PSOLIMP(pair), 0.f, c_misc[0], &k, &b, &own);
+  const float imp = c.dmin + c.y * (c.dmax - c.dmin), dimp = c.x < 1.f ? -c.span * c.p * c.e / c.width : 0.f;
+  efc_D_d(contact_invw(pair, mu), imp, dimp, &D, &dD);
+  return {D, dD, b, 0.f, 0.f, soft_scale(k, imp, c.width)};
 }
 
 // a contact's pyramid row e: n + sm (frame row c), c = 3 the normal's angular row (condim 4); condim 1: n
@@ -111,16 +151,18 @@ __device__ __forceinline__ float soft_edge(int e, int dim, float mu, float mus) 
 }
 #define SOFT_COMP(e) (1 + ((e) >> 1))
 
-// a contact's softened rows at y: their forces f and K = -df/dy = diag(k) + al 1' + 1 al' + c 1 1'
-struct SoftRows { float f[SOFT_ROWS], k[SOFT_ROWS], al[SOFT_ROWS], c; };
+// a contact's softened rows at y, of mean n: their forces f and K = -df/dy = diag(k) - a (ft 1' + 1 ft') + c 1 1', with
+// the band tau's slope a over the number of rows; df/dtau = ft - ht 1 and df/da = -gt 1
+struct SoftRows { float f[SOFT_ROWS], k[SOFT_ROWS], ft[SOFT_ROWS], n, a, c, ht, gt; };
 __device__ __forceinline__ void soft_rows(const float* y, int nr, float D, float ell, float slip, float lift,
                                           SoftRows& o) {
   float n = 0.f;
-  for (int e = 0; e < nr; e++) n += y[e];
+  SOFT_EACH_ROW(e, nr) n += y[e];
   n /= nr;
   float tau = 0.f, d1 = 0.f, d2 = 0.f;  // the band and its derivatives by n
-  if (lift > 0.f) {
-    const float l0 = lift * ell / 1.9375f, z = -slip * n / l0;
+  const float l0 = lift * ell / 1.9375f;
+  if (l0 > SOFT_EPS) {
+    const float z = -slip * n / l0;
     tau = l0 * (1.f + soft_relu(z)); d1 = -slip * soft_step(z); d2 = slip * slip / l0 * soft_step_slope(z);
   } else if (n < 0.f) {
     tau = -slip * n; d1 = -slip;
@@ -128,50 +170,75 @@ __device__ __forceinline__ void soft_rows(const float* y, int nr, float D, float
   const bool soft = tau > SOFT_EPS;
   const float a = d1 / nr;
   float gs = 0.f, hs = 0.f;
-  for (int e = 0; e < nr; e++) {
+  SOFT_EACH_ROW(e, nr) {
     if (!soft) {
       const bool on = y[e] < 0.f;
-      o.f[e] = on ? -D * y[e] : 0.f; o.k[e] = on ? D : 0.f; o.al[e] = 0.f;
+      o.f[e] = on ? -D * y[e] : 0.f; o.k[e] = on ? D : 0.f; o.ft[e] = 0.f;
       continue;
     }
     // G(u) = 2 F(u) - u S(u), the band's derivative of tau^2 F(u) over tau, and its slope
     const float u = -y[e] / tau, v = fminf(fmaxf(0.2f * u, -1.f), 1.f), v1 = v + 1.f, w = 1.f - v * v;
     const float G = v1 * v1 * v1 * ((0.9375f * v - 2.8125f) * v + 2.5f), G1 = 0.9375f * w * w;
     gs += G; hs += G - u * G1;
-    o.f[e] = D * tau * soft_relu(u); o.k[e] = D * soft_step(u); o.al[e] = -a * D * G1;
+    o.f[e] = D * tau * soft_relu(u); o.k[e] = D * soft_step(u); o.ft[e] = D * G1;
   }
+  o.n = n; o.a = a; o.ht = a * D * hs; o.gt = D * tau * gs;
   if (soft)
-    for (int e = 0; e < nr; e++) o.f[e] -= a * D * tau * gs;
-  o.c = a * a * D * hs + d2 / (nr * nr) * D * tau * gs;
+    SOFT_EACH_ROW(e, nr) o.f[e] -= a * o.gt;
+  o.c = a * o.ht + d2 / (nr * nr) * o.gt;
+}
+// the derivatives of soft_rows' tau and a by slip and lift
+__device__ __forceinline__ void soft_band_grad(float n, int nr, float ell, float slip, float lift, float* tau_,
+                                               float* a_) {
+  const float unit = ell / 1.9375f, l0 = lift * unit;
+  if (l0 > SOFT_EPS) {
+    const float z = -slip * n / l0, s1 = soft_step(z), s2 = soft_step_slope(z);
+    tau_[0] = -n * s1; a_[0] = -(s1 + z * s2) / nr;
+    tau_[1] = unit * (1.f + soft_tau_slope(z)); a_[1] = unit * slip * z * s2 / l0 / nr;
+  } else {
+    const bool on = n < 0.f;
+    tau_[0] = on ? -n : 0.f; a_[0] = on ? -1.f / nr : 0.f;
+    tau_[1] = on ? unit : 0.f; a_[1] = 0.f;
+  }
 }
 
-// contact_psi_vjp with the softened rows (its inputs and outputs; mus, O*, AW*: condim 4's). Returns whether a row
-// takes part
+// contact_psi_vjp with the softened rows (its inputs and outputs; mus, O*, AW*: condim 4's); gth (with sf.grad): the
+// cotangents of slip, lift and D. Returns whether a row takes part
 __device__ __forceinline__ bool soft_contact_vjp(const float* Vv, const float* Va, const float* Vl, const float* Ov,
                                                  const float* Oa, const float* Ol, const float* fr, float mu, float mus,
                                                  int dim, const SoftImp& si, const Softening& sf, float* Wv, float* Wa,
                                                  float* Wl, float* AWv, float* AWa, float* AWl, float* dbar,
-                                                 float* frbar) {
+                                                 float* frbar, float* gth) {
   const int nr = soft_nrow(dim);
   float ab[3], ob[3], yf[4], lf[4], y[SOFT_ROWS], l[SOFT_ROWS];
   for (int i = 0; i < 3; i++) { ab[i] = Va[i] + si.b * Vv[i]; ob[i] = Oa[i] + si.b * Ov[i]; }
   for (int j = 0; j < 3; j++) { yf[j] = dot3(fr + 3 * j, ab); lf[j] = dot3(fr + 3 * j, Vl); }
   yf[3] = dot3(fr, ob); lf[3] = dot3(fr, Ol);
-  for (int e = 0; e < nr; e++) {
+  SOFT_EACH_ROW(e, nr) {
     const float sm = soft_edge(e, dim, mu, mus);
     y[e] = yf[0] + sm * yf[SOFT_COMP(e)] + si.g; l[e] = lf[0] + sm * lf[SOFT_COMP(e)];
   }
   SoftRows o;
   soft_rows(y, nr, si.D, si.ell, sf.slip, sf.lift, o);
   bool any = false;
-  float ls = 0.f, as = 0.f;
-  for (int e = 0; e < nr; e++) { any = any || o.k[e] > 0.f; ls += l[e]; as += o.al[e] * l[e]; }
-  float cl[4] = {0.f, 0.f, 0.f, 0.f}, ca[4] = {0.f, 0.f, 0.f, 0.f}, db = 0.f;  // frame components of W_lam, W_a
-  for (int e = 0; e < nr; e++) {
-    const float sm = soft_edge(e, dim, mu, mus), kl = o.k[e] * l[e] + o.al[e] * ls + as + o.c * ls;
+  float ls = 0.f, lt = 0.f, lf_D = 0.f;
+  SOFT_EACH_ROW(e, nr) {
+    any = any || o.k[e] > 0.f;
+    ls += l[e]; lt += o.ft[e] * l[e]; lf_D += l[e] * o.f[e] / si.D;
+  }
+  if (sf.grad) {
+    float tau_[2], a_[2];
+    soft_band_grad(o.n, nr, si.ell, sf.slip, sf.lift, tau_, a_);
+    for (int i = 0; i < 2; i++) gth[i] = tau_[i] * (lt - o.ht * ls) - a_[i] * o.gt * ls;
+    gth[2] = lf_D;
+  }
+  const float all = o.c * ls - o.a * lt;  // K l = k l - a ft ls + all
+  float cl[4] = {0.f, 0.f, 0.f, 0.f}, ca[4] = {0.f, 0.f, 0.f, 0.f}, db = -lf_D * si.dD;  // frame parts of W_lam, W_a
+  SOFT_EACH_ROW(e, nr) {
+    const float sm = soft_edge(e, dim, mu, mus), kl = o.k[e] * l[e] - o.a * o.ft[e] * ls + all;
     cl[0] -= o.f[e]; ca[0] += kl;
     cl[SOFT_COMP(e)] -= sm * o.f[e]; ca[SOFT_COMP(e)] += sm * kl;
-    db += kl * si.gd - l[e] * o.f[e] * (si.dD / si.D);
+    db += kl * si.gd;
   }
   for (int i = 0; i < 3; i++) {
     Wl[i] = cl[0] * fr[i] + cl[1] * fr[3 + i] + cl[2] * fr[6 + i];
@@ -228,20 +295,37 @@ __device__ __forceinline__ float soft_mus(int pair) {
 #endif
 }
 
+// g[0..4] = Dbar dD/dsolimp of a precontact contact on curve c, whose impedance position pos = separation - width moves
+// with the width; D's derivatives by the values clamped in c are 0
+__device__ __forceinline__ void soft_solimp_vjp(const float* solimp, const SoftCurve& c, float invw, float Dbar,
+                                                float* g) {
+  const float om = 1.f - (c.dmin + c.y * (c.dmax - c.dmin)), a = Dbar / (invw * om * om), as = a * c.span;
+  g[0] = c.dmin == solimp[0] ? a * c.yc : 0.f;
+  g[1] = c.dmax == solimp[1] ? a * c.y : 0.f;
+  g[2] = as * c.p * c.e * (1.f - c.x) / c.width;
+  g[3] = c.mid == solimp[3] ? as * (1.f - c.p) * c.e * c.r : 0.f;
+  g[4] = c.p == solimp[4] && c.r > 0.f ? as * (c.lo ? c.u : -c.u) * logf(c.r) : 0.f;
+}
+
 // adj_contact_one for a precontact contact: cw as its cs. The point and the frame are constants, and the distance moves
 // with the bodies' normal velocity at the point: the geoms' closest points share it, being on the normal through it.
 // Returns the contact's bodies as adj_contacts packs them, -1 for none
 __device__ __noinline__ int adj_separated_contact(const Adj& s, const float* row, float* cw) {
   const int pair = (int)__float_as_uint(row[0]), b1 = c_gbody[PG1(pair)], b2 = c_gbody[PG2(pair)];
   const float mu = PMU(pair), p[3] = {row[2], row[3], row[4]}, zero[3] = {0.f, 0.f, 0.f};
-  const SoftImp si = soft_separated(s.sf, pair, mu, row[1]);
-  float fr[9], Va[3], Oa[3], Vl[3], Ol[3], AW[9], dbar, frbar[9];
+  const SoftCurve curve = soft_curve(s.sf.solimp, row[1]);
+  const SoftImp si = soft_separated(pair, mu, curve);
+  float fr[9], Va[3], Oa[3], Vl[3], Ol[3], AW[9], dbar, frbar[9], gth[3];
   soft_frame(row, fr);
   soft_motion(s, b1, b2, p, [&](int i) { return s.a[i] + si.b * s.v[i]; }, Va, Oa);
   soft_motion(s, b1, b2, p, [&](int i) { return s.lam[i]; }, Vl, Ol);
   if (!soft_contact_vjp(zero, Va, Vl, zero, Oa, Ol, fr, mu, soft_mus(pair), PDIM(pair), si, s.sf, cw, cw + 3, cw + 6,
-                        AW, AW + 3, AW + 6, &dbar, frbar))
+                        AW, AW + 3, AW + 6, &dbar, frbar, gth))
     return -1;
+  if (s.sf.grad) {
+    cw[CS_N] = gth[0]; cw[CS_N + 1] = gth[1];
+    soft_solimp_vjp(s.sf.solimp, curve, contact_invw(pair, mu), gth[2], cw + CS_N + 2);
+  }
   for (int t = 0; t < 3; t++) cw[9 + t] = p[t];
   for (int g = 0; g < 2; g++) {  // the distance's cotangent as a wrench on each body, about its origin
     const float* X = s.X[g ? b2 : b1];
@@ -260,6 +344,13 @@ __device__ __forceinline__ bool soft_used(const float* cw) {
   bool any = false;
   for (int t = 3; t < 9; t++) any = any || cw[t] != 0.f;
   return any;
+}
+// the lanes' contacts' parameter cotangents (cw's SOFT_CON words after CS_N) into s.gsoft
+__device__ __forceinline__ void soft_total(Adj& s, const float* g, int lane) {
+  for (int t = 0; t < SOFT_CON; t++) {
+    const float sum = warp_sum(g[t]);
+    if (lane == 0) s.gsoft[t < 2 ? t : t + 2] += sum;
+  }
 }
 """
 DEVICE_ANCHOR = surrogate.PARAM_ANCHOR
@@ -285,18 +376,18 @@ __device__ __forceinline__ void soft_block(const Adj& s, int pair, const float* 
   float V[3], O[3], y[SOFT_ROWS];
   soft_motion(s, c_gbody[PG1(pair)], c_gbody[PG2(pair)], p, [&](int i) { return s.a[i] + si.b * s.v[i]; }, V, O);
   const float yf[4] = {dot3(fr, V), dot3(fr + 3, V), dot3(fr + 6, V), dot3(fr, O)};
-  for (int e = 0; e < nr; e++) y[e] = yf[0] + soft_edge(e, dim, mu, mus) * yf[SOFT_COMP(e)] + si.g;
+  SOFT_EACH_ROW(e, nr) y[e] = yf[0] + soft_edge(e, dim, mu, mus) * yf[SOFT_COMP(e)] + si.g;
   SoftRows o;
   soft_rows(y, nr, si.D, si.ell, s.sf.slip, s.sf.lift, o);
   for (int t = 0; t < 3; t++) cw[t] = p[t];
   for (int t = 0; t < 9; t++) cw[3 + t] = fr[t];
   float* B = cw + 12;
   B[0] = nr * nr * o.c;
-  for (int e = 0; e < nr; e++) {  // (the rows sum to nr n: 1 al' + al 1' and 1 1' reach only B's first row)
+  SOFT_EACH_ROW(e, nr) {  // (the rows sum to nr n: 1 ft' + ft 1' and 1 1' reach only B's first row)
     const int c = SOFT_COMP(e);
-    const float sm = soft_edge(e, dim, mu, mus), dk = o.k[e] - ((zone >> e) & 1u ? si.D : 0.f);
-    B[0] += dk + 2.f * nr * o.al[e];
-    B[c] += sm * (dk + nr * o.al[e]);
+    const float sm = soft_edge(e, dim, mu, mus), dk = o.k[e] - ((zone >> e) & 1u ? si.D : 0.f), al = -nr * o.a * o.ft[e];
+    B[0] += dk + 2.f * al;
+    B[c] += sm * (dk + al);
     B[3 + c] += sm * sm * dk;
   }
 }
@@ -381,7 +472,7 @@ __device__ __noinline__ void adj_soft_hessian(Adj& s, int lane) {
       float fr[9];
       cp = pair = (int)__float_as_uint(row[0]);
       soft_frame(row, fr);
-      soft_block(s, pair, p, fr, soft_separated(s.sf, pair, PMU(pair), row[1]), 0u, cw);
+      soft_block(s, pair, p, fr, soft_separated(pair, PMU(pair), soft_curve(s.sf.solimp, row[1])), 0u, cw);
     }
     bool any = false;  // (softening leaves a contact far from its switches as it is)
 #pragma unroll
@@ -469,6 +560,9 @@ FLOSS = ("""      const int r = nf + __popc(bal & below);
 """, """      float ri[6];
       adj_row_impedance(c_dsolref, c_dsolimp, 0.f, c_dinvw[i], ri);
       s.Pv[i] += s.flk[i] * ri[1] * s.lam[i];  // (soft_adjoint: the slope for D on the zone)
+      const float x = -(s.a[i] + ri[1] * s.v[i]), edge = c_floss[i] / ri[4], tau = s.sf.floss * edge;
+      if (s.sf.grad && tau > SOFT_EPS)
+        gfloss += s.lam[i] * c_floss[i] * (soft_tau_slope((-x - edge) / tau) - soft_tau_slope((x - edge) / tau));
 """)
 LIMIT = ("""      if (act) {
         limit_row_vjp(sg, pos, s.a[i], s.v[i], s.lam[i], k, b, imp, dimp, D, dD, &pq, &pv);
@@ -479,14 +573,27 @@ LIMIT = ("""      if (act) {
       pv = s.lmk[i] * b * s.lam[i];                                                 // with the row's force and slope)
       s.Pq[i] += pq;
       s.Pv[i] += pv;
+      const float unit = soft_scale(k, imp, c_jsolimp[2]), tau = s.sf.limit * unit;
+      if (s.sf.grad && tau > SOFT_EPS)
+        glimit += sg * s.lam[i] * D * unit * soft_tau_slope(-(sg * s.a[i] + k * imp * pos + b * (sg * s.v[i])) / tau);
 """)
+LIMIT_SUMS = (
+    ("  const unsigned below = (1u << lane) - 1u;\n",
+     "  const unsigned below = (1u << lane) - 1u;\n"
+     "  float glimit = 0.f, gfloss = 0.f;  // (soft_adjoint: the softnesses' cotangents from the lane's rows)\n"),
+    ("  if (lane == 0 && nl != ",
+     "  if (s.sf.grad) {\n"
+     "    glimit = warp_sum(glimit); gfloss = warp_sum(gfloss);\n"
+     "    if (lane == 0) { s.gsoft[2] += glimit; s.gsoft[3] += gfloss; }\n  }\n"
+     "  if (lane == 0 && nl != "))
 
 PSI = ("#if HAS_CONDIM4\n  float AWv[3], AWa[3], AWl[3];\n" + surrogate.PSI_CALL4 + "#else\n" + surrogate.PSI_CALL3
        + "#endif\n",
-       """  float AWv[3], AWa[3], AWl[3];  // (soft_adjoint: contact_psi_vjp with the softened rows)
+       """  float AWv[3], AWa[3], AWl[3], gth[3];  // (soft_adjoint: contact_psi_vjp with the softened rows)
   const SoftImp si = {D, dD, b, k * imp * d, k * (imp + dimp * d), soft_scale(k, imp, PSOLIMP(pair)[2])};
   const bool active = soft_contact_vjp(Vv, Va, Vl, Ov, Oa, Ol, fr, mu, soft_mus(pair), dim, si, s.sf, Wv, Wa, Wl, AWv,
-                                       AWa, AWl, cot, cot + 4);
+                                       AWa, AWl, cot, cot + 4, gth);
+  if (s.sf.grad) { cs[CS_N] = gth[0]; cs[CS_N + 1] = gth[1]; }
 """)
 STOP_GRAD = ("  contact_pbar_motion(Wv, Wa, Wl, Ov, Oa, Ol, cot + 1);\n",
              "  contact_pbar_motion(Wv, Wa, Wl, Ov, Oa, Ol, cot + 1);\n"
@@ -496,6 +603,8 @@ STOP_GRAD = ("  contact_pbar_motion(Wv, Wa, Wl, Ov, Oa, Ol, cot + 1);\n",
 PRIMITIVE = ("  if (zone) {  // the primitive's VJP", "  if (active) {  // the primitive's VJP")
 
 CONTACT_LOOP = (
+    ("    float cw[CS_N];", "    float cw[CS_N + SOFT_CON];"),
+    ("    for (int k = 0; k < CS_N; k++) cw[k] = 0.f;", "    for (int k = 0; k < CS_N + SOFT_CON; k++) cw[k] = 0.f;"),
     ("  for (int c0 = 0; c0 < ncon; c0 += 32) {\n    const int c = c0 + lane, nb = min(32, ncon - c0);\n",
      "  const int ntot = ncon + uniform_int(s.npre, 8);  // (soft_adjoint: the precontact contacts after the tape's)\n"
      "  if (s.clip) clip_begin(s, ntot, lane);\n"
@@ -509,13 +618,18 @@ CONTACT_LOOP = (
      "    if (s.clip && c < ntot)  // (grad_clip)\n"
      "      clip_store(s, c, c < ncon ? pair : (int)__float_as_uint(s.pre[SOFT_HEAD_WORDS + SOFT_ROW_WORDS * (c - ncon)]),\n"
      "                 cb >= 0, c < ncon && !(cb & 255), cw);\n"
+     "    if (s.sf.grad) soft_total(s, cw + CS_N, lane);\n"
      "    const unsigned skip = __ballot_sync(0xffffffffu, on && !use)"))
 _USED = re.compile(r"      if \(zone((?: && dr != ADJ_NO_REPLAY)?)\) cb = ")
 
-KERNEL_SIG = (surrogate.KERNEL_SIG[0], "                          const float* ctrl ADJ_SOFT_PARAM, Softening soft, "
-              "const float* pre, int only, float* clip) {\n")
+KERNEL_SIG = (surrogate.KERNEL_SIG[0], "                          const float* ctrl ADJ_SOFT_PARAM, const float* soft, "
+              "int stop_grad, const float* pre,\n                          int only, float* clip, float* gsoft) {\n")
 KERNEL_INIT = (surrogate.KERNEL_INIT[0], surrogate.KERNEL_INIT[0] + "  if (lane == 0) {  // (soft_adjoint)\n"
-               "    s.sf = soft;\n    s.clip = clip ? clip + (size_t)w * CLIP_WORDS : nullptr;\n  }\n")
+               "    s.sf = soft_load(soft + (size_t)w * SOFT_PARAMS, stop_grad, gsoft != nullptr);\n"
+               "    s.clip = clip ? clip + (size_t)w * CLIP_WORDS : nullptr;\n  }\n"
+               "  if (lane < SOFT_PARAMS) s.gsoft[lane] = 0.f;\n")
+KERNEL_END = ("  if (lane == 0) info[w] = s.flags;\n", "  if (lane == 0) info[w] = s.flags;\n"
+              "  if (gsoft && lane < SOFT_PARAMS) gsoft[(size_t)w * SOFT_PARAMS + lane] = s.gsoft[lane];  // (soft_adjoint)\n")
 KERNEL_LOOP = ("  for (int k = nsub - 1; k >= 0; k--) {\n    const size_t r = (size_t)w * nsub + k;\n",
                "  // (soft_adjoint: only the substep `only`, if >= 0)\n"
                "  for (int k = only < 0 ? nsub - 1 : only; k >= max(only, 0); k--) {\n"
@@ -528,9 +642,8 @@ KERNEL_STEP = ("    adj_substep(s, tape + r * REC_WORDS, lane,",
 # a variant unit's <unit>_adjoint (jax_ffi.VARIANT_UNIT)
 UNIT = (("int* info, const float* ctrl, float clamp_soft) {",
          "int* info, const float* ctrl, float clamp_soft, const float* soft, int stop_grad, const float* pre,\n"
-         "                           int only, float* clip) {\n"
-         "  Softening sf = {soft[0], soft[1], soft[2], soft[3], {soft[4], soft[5], soft[6], soft[7], soft[8]}, stop_grad};"),
-        ("ADJ_SOFT_ARG(clamp_soft));", "ADJ_SOFT_ARG(clamp_soft), sf, pre, only, clip);"))
+         "                           int only, float* clip, float* gsoft) {"),
+        ("ADJ_SOFT_ARG(clamp_soft));", "ADJ_SOFT_ARG(clamp_soft), soft, stop_grad, pre, only, clip, gsoft);"))
 
 
 def _rep(src, a, b):
@@ -578,8 +691,9 @@ def check(m):
 
 def apply(unit, maxcon):
     """An adjoint variant's unit (jax_ffi.library_sources) with the softened rows; its <unit>_adjoint then also takes the
-    softnesses and the precontact solimp (9 floats), contact_stop_grad, the precontact tables of the tape's records
-    (table_words(maxcon) words each; null: none), the one substep to run (-1: all) and grad_clip's store (null: no clip)."""
+    worlds' PARAMS parameters each, contact_stop_grad, the precontact tables of the tape's records (table_words(maxcon)
+    words each; null: none), the one substep to run (-1: all), grad_clip's store (null: no clip) and the parameters'
+    cotangents to write (null: not asked for)."""
     row0 = adjoint.contact_row_line(unit)
     limits = _function(unit, "void adj_limits(Adj& s, int lane")
     limit_row = _find(r"^(      const int r = [^\n]*nl \+[^\n]*)\n", limits, "adj_limits' limit row")
@@ -592,10 +706,10 @@ def apply(unit, maxcon):
     hessian = (HESSIAN.replace("@FLOSS@", FLOSS_HESSIAN if floss else "").replace("@LIMIT_ROW@", limit_row)
                .replace("@ROW0@", row0).replace("@USE@", use).replace("@REPLAY@", _replay(one)))
     end = surrogate.ADJ_STRUCT[0]
-    edits = [(STRUCT_ANCHOR, STRUCT + STRUCT_ANCHOR), (end, end[:-len("};")] + FIELDS.lstrip("\n") + "};"),
+    edits = [(STRUCT_ANCHOR, f"#define SOFT_PARAMS {PARAMS}\n" + STRUCT + STRUCT_ANCHOR), (end, end[:-len("};")] + FIELDS.lstrip("\n") + "};"),
              (DEVICE_ANCHOR, words + grad_clip.DEVICE + DEVICE + DEVICE_ANCHOR), DECL, SOLVE, LIMIT, PSI,
              STOP_GRAD, PRIMITIVE, (HESSIAN_ANCHOR, hessian + HESSIAN_ANCHOR), KERNEL_SIG, KERNEL_INIT, KERNEL_LOOP,
-             KERNEL_STEP, *UNIT]
+             KERNEL_STEP, KERNEL_END, *UNIT]
     if floss:
         edits.append(FLOSS)
     new = contacts
@@ -605,9 +719,10 @@ def apply(unit, maxcon):
     if n != 1:
         raise RuntimeError(f"forest_engine.soft_adjoint: adj_contacts' use of a contact found {n} times")
     unit = _rep(unit, contacts, new)
+    new = limits
+    for a, b in LIMIT_SUMS:
+        new = _rep(new, a, b)
+    unit = _rep(unit, limits, new)
     for a, b in edits:
         unit = _rep(unit, a, b)
-    if maxcon:  # the precontact solimp's power is its own, not the one all the model's rows share
-        unit = re.sub(r"^#define SOLIMP_POW2 1", "#define SOLIMP_POW2 0", unit, flags=re.M)
-        unit = re.sub(r"^#define ADJ_SOLIMP_POWER [^\n]*\n", "", unit, flags=re.M)
     return unit + grad_clip.KERNELS

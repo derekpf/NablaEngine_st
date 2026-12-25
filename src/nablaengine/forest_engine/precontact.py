@@ -1,15 +1,17 @@
 """The separated contacts of the forest engine's precontact rows (forest_engine.soft_adjoint): one table per tape record.
 
-k_precontact collides a record's configuration again with every pair's margin widened by the precontact width: a
-translation unit of its own on the engine text of the model with those margins (forest_engine.margin), so that a contact
-that is about to touch is found by the collision code, and with the manifold, that the forward finds it with when it
-does. A contact at distance d is stored at the impedance position d - margin - width, in [-width, 0) while it is
+k_precontact collides a record's configuration again with every pair's margin widened by the world's precontact width, an
+input: a translation unit of its own on the engine text of a model with margins (forest_engine.margin), so that a
+contact that is about to touch is found by the collision code, and with the manifold, that the forward finds it with
+when it does. A contact at distance d is stored at the impedance position d - margin - width, in [-width, 0) while it is
 separated.
 
 MJX only collides the max_geom_pairs pairs of a group (geom types, meshes, condim; not planes) with the closest bounding
 spheres, and gives rows only to the max_contact_points closest contacts of a condim, the touching ones included. The same
 culling (None: none) selects the contacts here.
 """
+import re
+
 import mujoco
 import numpy as np
 
@@ -21,6 +23,7 @@ _CONTACTS = {(G.mjGEOM_PLANE, G.mjGEOM_SPHERE): 1, (G.mjGEOM_PLANE, G.mjGEOM_CAP
              (G.mjGEOM_SPHERE, G.mjGEOM_SPHERE): 1, (G.mjGEOM_SPHERE, G.mjGEOM_CAPSULE): 1,
              (G.mjGEOM_CAPSULE, G.mjGEOM_CAPSULE): 2}
 _PAIR_CONTACTS = 4
+TINY = 1e-30  # (metres) a margin that rounds away next to any width
 MAX_TABLE = 255  # contacts of a table (the adjoint counts them in 8 bits)
 
 KERNEL = r"""
@@ -85,12 +88,13 @@ __device__ int pre_candidates(PreS& s, int lane) {
   return n;
 }
 
-__global__ void __launch_bounds__(32) k_precontact(int nw, int nsub, const float* tape, const float* com, float width,
-                                                   float* table) {
+__global__ void __launch_bounds__(32) k_precontact(int nw, int nsub, const float* tape, const float* com,
+                                                   const float* soft, float* table) {
   __shared__ __align__(16) PreS s;
   const int lane = threadIdx.x, r = blockIdx.x;
   if (r >= nw * nsub) return;
   if (lane == 0) { s.ncon = s.unsupported = 0; s.min_nu_bits = 0x7f800000; s.fric = 1.f; }
+  if (lane == 0) s_width = fmaxf(soft[(size_t)(r / nsub) * PRE_PARAMS + PRE_WIDTH], 0.f);
   dst_fk(s, tape + (size_t)r * REC_WORDS + OFF_QPOS, com, r / nsub, lane);
   for (int g = lane; g < NGEOMC; g += 32) {  // geom_poses (step.py)
     const int b = c_gbody[g];
@@ -111,7 +115,7 @@ __global__ void __launch_bounds__(32) k_precontact(int nw, int nsub, const float
     int rank = 0;
     for (int o = 0; o < n; o++)
       rank += PDIM(s.key[o] >> 5) == dim && (s.pos[o] < s.pos[c] || (s.pos[o] == s.pos[c] && s.key[o] < s.key[c]));
-    s.kept[c] = rank < PRE_POINTS && s.pos[c] >= -width;
+    s.kept[c] = rank < PRE_POINTS && s.pos[c] >= -s_width;
   }
   __syncwarp();
   float* t = table + (size_t)r * PRE_TABLE_WORDS;
@@ -136,12 +140,27 @@ def _contacts(m, p):
     return _CONTACTS.get(margin.pair_types(m, p), _PAIR_CONTACTS)
 
 
-def widened(m, width):
-    """m with every contact pair's margin widened by width (metres)."""
+def widened(m):
+    """m whose engine text has the code of a margin on every contact pair: the zero margins become TINY, which a width
+    absorbs (run_time_width)."""
     import copy
     m = copy.copy(m)
-    m.pair_margin[:] += width
+    m.pair_margin[m.pair_margin == 0] = TINY
     return m
+
+
+def run_time_width(src):
+    """The engine text of a widened model with every pair's margin widened by the world's precontact width, s_width."""
+    decl = "#define PMARGIN(pr) (c_pmarg[pr])\n"
+    if src.count(decl) != 1:
+        raise RuntimeError("forest_engine.precontact: the margins' declaration")
+    src = src.replace(decl, "__shared__ float s_width;  // (forest_engine.precontact: k_precontact's world's width)\n"
+                            "#define PMARGIN(pr) (c_pmarg[pr] + s_width)\n")
+    convex = "return c_cvmk[lo] == key ? c_cvmv[lo] : 0.f;"  # (forest_engine.margin_convex.decl)
+    if "c_cvmv" in src and src.count(convex) != 1:
+        raise RuntimeError("forest_engine.precontact: the convex pairs' margins")
+    src = src.replace(convex, "return c_cvmk[lo] == key ? c_cvmv[lo] + s_width : 0.f;")
+    return re.sub(r"^#define CVM_PMESH_MAX (\S+)$", r"#define CVM_PMESH_MAX (\1 + s_width)", src, flags=re.M)
 
 
 def groups(m, max_geom_pairs=None):
@@ -178,7 +197,7 @@ def check(m, terrain=None):
 
 
 def kernel(m, max_geom_pairs=None, max_contact_points=None):
-    """k_precontact and what it needs, to follow the engine text of the widened model m."""
+    """k_precontact and what it needs, to follow the engine text (run_time_width) of the widened model m."""
     found, table = capacity(m, max_geom_pairs, max_contact_points)
     if table > MAX_TABLE:
         raise ValueError(f"precontact rows: up to {table} separated contacts, more than {MAX_TABLE}: cull them with "
@@ -190,7 +209,7 @@ def kernel(m, max_geom_pairs=None, max_contact_points=None):
         "PRE_GROUP_MAX": max(map(len, culled), default=0), "PRE_NCAND": len(keep) + len(culled) * (max_geom_pairs or 0),
         "PRE_MAXCON": found, "PRE_POINTS": found if max_contact_points is None else max_contact_points,
         "PRE_TABLE_WORDS": soft_adjoint.table_words(table), "PRE_HEAD_WORDS": soft_adjoint.HEAD_WORDS,
-        "PRE_ROW_WORDS": soft_adjoint.ROW_WORDS}
+        "PRE_ROW_WORDS": soft_adjoint.ROW_WORDS, "PRE_PARAMS": soft_adjoint.PARAMS, "PRE_WIDTH": 6}
     text = "".join(f"#define {k} {v}\n" for k, v in defines.items())
     text += arr("c_pre_all", keep) + arr("c_pre_group", [p for g in culled for p in g])
     text += arr("c_pre_start", np.cumsum([0] + [len(g) for g in culled]).tolist())

@@ -9,8 +9,9 @@ width; their points and frames are constants (contact_stop_grad) and their dista
 contact_grad_clip_wrt_med: the geoms' cotangents from the distances' derivatives, scaled per geom; and, with moving
 contact points and frames (clip_exact; also on BOXES, contacts between bodies and with the world's box and capsule),
 from MuJoCo C's step with the geom moved on its body.
-Prints each option set's relative gradient error per world (qpos in tangent coordinates, qvel, ctrl) and how far the
-options move the gradient; exit status 1 if a median exceeds 1e-3 or the worst world 1e-2, or if the clipped gradient of
+Prints each option set's relative gradient error per world (qpos in tangent coordinates, qvel, ctrl), how far the options
+move the gradient, and the largest relative error over the worlds of the gradient by a softness or a value of the
+precontact solimp; exit status 1 if a median exceeds 1e-3 or the worst world or parameter 1e-2, or if the clipped gradient of
 several substeps is not that of the substeps one by one.
 
   python scripts/forest/soft_adjoint_check.py [--worlds 16]
@@ -256,6 +257,24 @@ class Reference:
             out.append(g)
         return out
 
+    def parameter_gradient(self, wq, wv):
+        """By the nonzero softnesses, then the values of the precontact solimp (the bands' scales and rows held)."""
+        base, out = (self.opt, self.solimp), []
+        x0 = np.zeros(self.m.nv), self.v, self.u
+        for k in [k for k in SMOOTH if base[0].get(k)] + list(range(5 if self.solimp else 0)):
+            L = []
+            for s in (1e-6, -1e-6):
+                self.opt, self.solimp = dict(base[0]), list(base[1] or ())
+                if k in SMOOTH:
+                    self.opt[k] += s
+                else:
+                    self.solimp[k] += s
+                q1, v1 = self.step(*x0)
+                L.append(wq @ q1 + wv @ v1)
+            self.opt, self.solimp = base
+            out.append((L[0] - L[1]) / 2e-6)
+        return np.array(out)
+
 
 def states(m, n):
     rng = np.random.default_rng(0)
@@ -366,34 +385,41 @@ def main():
     rng = np.random.default_rng(1)
     wq, wv = rng.normal(size=m.nq), rng.normal(size=m.nv)
     gq, gv = f(np.tile(wq, (n, 1))), f(np.tile(wv, (n, 1)))
-    adjoints = {w: soft_adjoint.SoftAdjoint(m, precontact_width=w) for w in (0.0, PRECONTACT["precontact_solimp"][2])}
+    adjoints = {pre: soft_adjoint.SoftAdjoint(m, precontact=pre) for pre in (False, True)}
+    row_options = lambda opt: {k: x for k, x in opt.items() if k in SMOOTH or k in PRECONTACT}
     failed, hard = False, None
     for name, opt in OPTIONS.items():
-        adj = adjoints[opt.get("precontact_solimp", (0, 0, 0.0))[2]]
-        g = adj.backward(tape, one, com, gq, gv, substeps=1, contact_stop_grad=True, **opt)
+        soft, k = soft_adjoint.softening(**row_options(opt)), opt.get("contact_grad_clip_wrt_med", 0.0)
+        g = adjoints["precontact_solimp" in opt].backward(tape, one, com, gq, gv, soft, substeps=1, contact_stop_grad=True,
+                                                          contact_grad_clip_wrt_med=k)
         got = [np.concatenate([tangent(m, q[w], np.asarray(g[0][w], float)), g[1][w], g[2][w]]) for w in range(n)]
         refs = [Reference(m, q[w], v[w], u[w], opt) for w in range(n)]
-        if "contact_grad_clip_wrt_med" in opt:
+        if k:
             norms = np.array([x.geom_norms(wq, wv) for x in refs])
-            for x, scale in zip(refs, clip_scales(norms, opt["contact_grad_clip_wrt_med"])):
+            for x, scale in zip(refs, clip_scales(norms, k)):
                 x.scale_geoms(scale)
         ref = [np.concatenate(x.gradient(wq, wv)) for x in refs]
         hard = hard or ref
         err = [np.linalg.norm(a - b) / np.linalg.norm(b) for a, b in zip(got, ref)]
         moved = [np.linalg.norm(a - b) / np.linalg.norm(b) for a, b in zip(ref, hard)]
         failed |= np.median(err) > 1e-3 or max(err) > 1e-2
+        by = np.array([x.parameter_gradient(wq, wv) for x in refs])
+        on = [i for i, key in enumerate(SMOOTH) if opt.get(key)] + [4 + i for i in range(5) if "precontact_solimp" in opt]
+        perr = np.linalg.norm(np.asarray(g[4], float)[:, on] - by, axis=0) / np.linalg.norm(by, axis=0)
+        failed |= max(perr, default=0.0) > 1e-2
         print(f"{name:13s} error median {np.median(err):.1e} max {max(err):.1e}   change from the hard rows "
-              f"median {np.median(moved):.1e} max {max(moved):.1e}")
-    k = 0.5
-    g = adjoints[0.0].backward(tape, one, com, gq, gv, substeps=1, contact_grad_clip_wrt_med=k)[0]
+              f"median {np.median(moved):.1e} max {max(moved):.1e}   parameters {max(perr, default=0.0):.1e}")
+    k, hard_rows = 0.5, soft_adjoint.softening()
+    g = adjoints[False].backward(tape, one, com, gq, gv, hard_rows, substeps=1, contact_grad_clip_wrt_med=k)[0]
     failed |= report("clip_exact", m, q, g, clip_exact(m, q, v, u, wq, wv, k))
-    S, opt, adj = 4, OPTIONS["all_clip"], adjoints[PRECONTACT["precontact_solimp"][2]]
+    S, soft = 4, soft_adjoint.softening(**SMOOTH, **PRECONTACT)
     tape = jax_ffi.forward(f(q), f(v), f(0 * v), f(u), one, com, iterations=50, substeps=S, tape=True)[4]
-    whole, parts, gu = adj.backward(tape, one, com, gq, gv, substeps=S, **opt), (gq, gv), 0.0
+    clipped = lambda tape, *g, S: adjoints[True].backward(tape, one, com, *g, soft, substeps=S, contact_grad_clip_wrt_med=k)
+    whole, parts, gu, gs = clipped(tape, gq, gv, S=S), (gq, gv), 0.0, 0.0
     for record in jnp.split(tape, S, axis=1)[::-1]:
-        *parts, du, _ = adj.backward(record, one, com, *parts, substeps=1, **opt)
-        gu = gu + du
-    err = max(float(abs(a - b).max() / abs(b).max()) for a, b in zip(whole, (*parts, gu)))
+        *parts, du, _, ds = clipped(record, *parts, S=1)
+        gu, gs = gu + du, gs + ds
+    err = max(float(abs(a - b).max() / abs(b).max()) for a, b in zip((*whole[:3], whole[4]), (*parts, gu, gs)))
     failed |= err > 1e-5
     print(f"{S} substeps    difference from one by one {err:.1e}")
     m = mujoco.MjModel.from_xml_string(BOXES)
@@ -405,7 +431,7 @@ def main():
     wq, wv = rng.normal(size=m.nq), rng.normal(size=m.nv)
     gq, gv, adj = f(np.tile(wq, (n, 1))), f(np.tile(wv, (n, 1))), soft_adjoint.SoftAdjoint(m)
     for k in (1e9, 0.5):
-        g = adj.backward(tape, one, com, gq, gv, substeps=1, contact_grad_clip_wrt_med=k)[0]
+        g = adj.backward(tape, one, com, gq, gv, hard_rows, substeps=1, contact_grad_clip_wrt_med=k)[0]
         failed |= report(f"boxes k={k:g}", m, q, g, clip_exact(m, q, v, u, wq, wv, k))
     return int(failed)
 

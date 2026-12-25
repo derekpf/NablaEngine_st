@@ -166,19 +166,31 @@ with another `contact_surrogate` value raises `RuntimeError`.
 from nablaengine import jax_ffi, soft_adjoint
 
 jax_ffi.init(model=m, foot_pairs=[])
-adj = soft_adjoint.SoftAdjoint(m, precontact_width=1.0, max_geom_pairs=12, max_contact_points=30)
+adj = soft_adjoint.SoftAdjoint(m, precontact=True, max_geom_pairs=12, max_contact_points=30)
+soft = soft_adjoint.softening(stickslip=0.05, liftoff=0.05, limit=0.05, frictionloss=0.05,
+                              precontact_solimp=(0.0, 0.02, 1.0, 1.0, 10.0))
 q1, v1, warm1, info, tape = jax_ffi.forward(q, v, warm, ctrl, friction, com, substeps=n, tape=True)
-g = adj.backward(tape, friction, com, g_q1, g_v1, substeps=n, stickslip=0.05, liftoff=0.05, limit=0.05,
-                 frictionloss=0.05, precontact_solimp=(0.0, 0.02, 1.0, 1.0, 10.0), contact_stop_grad=True)
+g_q, g_v, g_ctrl, flags, g_soft = adj.backward(tape, friction, com, g_q1, g_v1, soft, substeps=n,
+                                               contact_stop_grad=True)
 ```
 
 The gradient of the unchanged step with softened constraint rows, linearized at the step's own (hard) solution; there is
-no second solve. `backward` returns what `jax_ffi.backward` returns.
+no second solve. `backward` returns what `jax_ffi.backward` returns, and `g_soft`.
 
-| option | default | meaning |
+`softening(...)` packs the rows' parameters into a float32 array (9,), an input of `backward`: they can be traced and
+change from call to call without a new build or trace, and one row per world, (B, 9), gives each world its own.
+`g_soft` (B, 9) is each world's gradient by its row, that of the softened step at the hard solution, so they can be
+trained. The bands' length scales are constants in every gradient, as in MJX. Rows whose
+band is 0 are hard and give the softness no gradient, so train it from a positive value, e.g. through its logarithm.
+
+| `softening` | default | meaning |
 |---|---|---|
 | `stickslip`, `liftoff`, `limit`, `frictionloss` | 0.0 | MJX's constraint cost smoothing (`opt.*_softness`): the band over which stick/slip, contact liftoff, joint limits and dof friction loss switch; 0 is the hard row |
-| `precontact_solimp` | None | impedance of the rows of contacts still separated by less than its width, which is the build's `precontact_width` |
+| `precontact_solimp` | None | impedance of the rows of contacts still separated by less than its width; needs a build with `precontact=True` |
+
+| `backward` | default | meaning |
+|---|---|---|
+| `soft_grad` | True | return `g_soft`; False (then None) saves its time |
 | `contact_stop_grad` | False | hold contact points and frames constant (the distance keeps its gradient) |
 | `contact_grad_clip_wrt_med` | 0.0 | MuJoCo Warp's clip: in each substep, a geom's pose cotangent from its contacts is scaled down to at most this times the median norm over the geoms of all worlds of the call; 0 is no clip |
 
