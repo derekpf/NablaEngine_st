@@ -186,7 +186,8 @@ def tables(m, ts, kten, acts):
             + tab("int", "c_tsg0", len(ts), I(sg0), "tendon: its first segment")
             + tab("int", "c_tsgn", len(ts), I(sgn), "its number of segments (0: a fixed tendon)")
             + tab("signed char", "c_tpos", len(ts) * m.nv, I(tpos), "dof -> its support entry (-1: none)")
-            + tab("int", "c_sgk", n1(len(segs)), I(s["kind"] for s in segs), "segment: 0 site-site, 1 sphere, 2 cylinder")
+            + tab("int", "c_sgt", n1(len(segs)), I(k for k, n in enumerate(sgn) for _ in range(n)), "segment: its tendon")
+            + tab("int", "c_sgk", n1(len(segs)), I(s["kind"] for s in segs), "its kind: 0 site-site, 1 sphere, 2 cylinder")
             + tab("int", "c_sgs0", n1(len(segs)), I(sites.index(s["s0"]) for s in segs), "its first site")
             + tab("int", "c_sgs1", n1(len(segs)), I(sites.index(s["s1"]) for s in segs), "its last site")
             + tab("int", "c_sgg", n1(len(segs)), I(geoms.index(s["g"]) if s["g"] >= 0 else -1 for s in segs),
@@ -713,17 +714,19 @@ __device__ __forceinline__ void sp_row_w(Adj& s, int t, float D, float cl, float
   float* w = s.tw + KTEN * t;
   for (int q = 0; q < c_tnd[t]; q++) w[q] += D * cl * (s.a[d[q]] + b * s.v[d[q]]) + sg * D * x * s.lam[d[q]];
 }
+// a lane's pose cotangents (adj_spatial adds the lanes' to s.fb, s.tb)
+struct SpBar { float f[NB][3], t[NB][3]; };
 // body b's pose cotangent of a point cotangent pb at world point p (b 0: none)
-__device__ __forceinline__ void sp_pt_bar(Adj& s, int b, const float* p, const float* pb) {
+__device__ __forceinline__ void sp_pt_bar(const Adj& s, SpBar& o, int b, const float* p, const float* pb) {
   if (b <= 0) return;
   float t[3], r[3] = {p[0] - s.X[b][0], p[1] - s.X[b][1], p[2] - s.X[b][2]};
   cross(r, pb, t);
-  for (int k = 0; k < 3; k++) { s.fb[b][k] += pb[k]; s.tb[b][k] += t[k]; }
+  for (int k = 0; k < 3; k++) { o.f[b][k] += pb[k]; o.t[b][k] += t[k]; }
 }
 // the end p (body b) of a piece with g = coefficient x u (J . W's term g . V_W(p)): the support dofs' axes / anchors
 // (pose cotangents of their bodies) and the point's own cotangent pbar += g x omega_W; also V_W(p) into vw
-__device__ void sp_end_bar(Adj& s, int t, int b, const float* p, const float* g, const float* w, float* pbar,
-                           float* vw) {
+__device__ void sp_end_bar(const Adj& s, SpBar& o, int t, int b, const float* p, const float* g, const float* w,
+                           float* pbar, float* vw) {
   for (int k = 0; k < 3; k++) vw[k] = 0.f;
   for (int bb = b; bb > 0; bb = c_parent[bb]) {
     const int i0 = c_dadr[bb], nd = JT_OF(bb) == JFREE ? 6 : 1;
@@ -739,7 +742,7 @@ __device__ void sp_end_bar(Adj& s, int t, int b, const float* p, const float* g,
       if (jt == JSLIDE) {  // g . z w: z rotates with bb
         for (int c = 0; c < 3; c++) u3[c] = wk * g[c];
         cross(z, u3, t3);
-        for (int c = 0; c < 3; c++) s.tb[bb][c] += t3[c];
+        for (int c = 0; c < 3; c++) o.t[bb][c] += t3[c];
         continue;
       }
       // g . (z x (p - X)) w: X bar = -w (g x z), z bar = w (p - X) x g, p bar = w (g x z)
@@ -748,146 +751,153 @@ __device__ void sp_end_bar(Adj& s, int t, int b, const float* p, const float* g,
       cross(r, g, u3);
       for (int c = 0; c < 3; c++) u3[c] *= wk;
       cross(z, u3, t3);
-      for (int c = 0; c < 3; c++) { s.fb[bb][c] -= wk * gz[c]; s.tb[bb][c] += t3[c]; pbar[c] += wk * gz[c]; }
+      for (int c = 0; c < 3; c++) { o.f[bb][c] -= wk * gz[c]; o.t[bb][c] += t3[c]; pbar[c] += wk * gz[c]; }
     }
   }
 }
-// P_q += d/dq [J_t(q) . W] of spatial tendon t (W = s.tw's row on the support), as pose cotangents (s.fb, s.tb)
-__device__ void sp_hvp(Adj& s, int t) {
+// P_q += d/dq [J_t(q) . W] of segment sg of its spatial tendon t (W = s.tw's row on the support), as pose cotangents
+__device__ void sp_hvp(const Adj& s, SpBar& o, int sg) {
+  const int t = c_sgt[sg];
   const float* w = s.tw + KTEN * t;
-  for (int sg = c_tsg0[t]; sg < c_tsg0[t] + c_tsgn[t]; sg++) {
-    const int s0 = c_sgs0[sg], s1 = c_sgs1[sg], b0 = c_stb[s0], b1 = c_stb[s1];
-    const float sc = c_sgsc[sg];
-    float x0[3], x1[3];
-    sp_site(s.Q, s.X, s0, x0);
-    sp_site(s.Q, s.X, s1, x1);
-    // the pieces: (pa, ba, tangent index of pa or -1, pb, bb, tangent index of pb or -1)
-    float P[2][2][3];
-    int Bd[2][2], Tg[2][2], np = 1;
-    float t0[3], t1[3], p0l[3], p1l[3], xg[3], qg[4];
-    int bg = 0;
-    float wl = -1.f;
-    if (c_sgk[sg] != 0) wl = sp_wrap(s.Q, s.X, sg, x0, x1, t0, t1, p0l, p1l, xg, qg);
-    if (wl >= 0.f) {
-      bg = c_wgb[c_sgg[sg]];
-      np = 2;
-      for (int k = 0; k < 3; k++) { P[0][0][k] = x0[k]; P[0][1][k] = t0[k]; P[1][0][k] = t1[k]; P[1][1][k] = x1[k]; }
-      Bd[0][0] = b0; Bd[0][1] = bg; Bd[1][0] = bg; Bd[1][1] = b1;
-      Tg[0][0] = -1; Tg[0][1] = 0; Tg[1][0] = 1; Tg[1][1] = -1;
-    } else {
-      for (int k = 0; k < 3; k++) { P[0][0][k] = x0[k]; P[0][1][k] = x1[k]; }
-      Bd[0][0] = b0; Bd[0][1] = b1; Tg[0][0] = Tg[0][1] = -1;
-    }
-    float tbar[2][3] = {{0.f, 0.f, 0.f}, {0.f, 0.f, 0.f}};  // the tangent points' world cotangents (sliding part)
-    for (int pc = 0; pc < np; pc++) {
-      const float *pa = P[pc][0], *pb = P[pc][1];
-      const int ba = Bd[pc][0], bb = Bd[pc][1];
-      if (ba == bb) continue;
-      float u[3] = {pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]};
-      const float n = sqrtf(dot3(u, u));
-      const bool fix = n < SP_MINVAL;
-      if (fix) { u[0] = 1.f; u[1] = u[2] = 0.f; }
-      else for (int k = 0; k < 3; k++) u[k] /= n;
-      float ga[3], gb[3], pba[3] = {0.f, 0.f, 0.f}, pbb[3] = {0.f, 0.f, 0.f}, va[3], vb[3];
-      for (int k = 0; k < 3; k++) { gb[k] = sc * u[k]; ga[k] = -sc * u[k]; }
-      sp_end_bar(s, t, bb, pb, gb, w, pbb, vb);
-      sp_end_bar(s, t, ba, pa, ga, w, pba, va);
-      if (!fix) {  // u's cotangent sc (V_W(pb) - V_W(pa)) onto the ends
-        float ub[3] = {sc * (vb[0] - va[0]), sc * (vb[1] - va[1]), sc * (vb[2] - va[2])};
-        const float uu = dot3(u, ub);
-        for (int k = 0; k < 3; k++) {
-          const float db = (ub[k] - u[k] * uu) / n;
-          pbb[k] += db; pba[k] -= db;
-        }
-      }
-      sp_pt_bar(s, bb, pb, pbb);
-      sp_pt_bar(s, ba, pa, pba);
-      if (Tg[pc][1] >= 0) for (int k = 0; k < 3; k++) tbar[Tg[pc][1]][k] += pbb[k];
-      if (Tg[pc][0] >= 0) for (int k = 0; k < 3; k++) tbar[Tg[pc][0]][k] += pba[k];
-    }
-    if (np == 2) {  // the tangent points' motion over the geom: through the sites' local coordinates p0l, p1l
-      float tl[2][3];
-      const float qc[4] = {qg[0], -qg[1], -qg[2], -qg[3]};
-      qrot(qc, tbar[0], tl[0]);
-      qrot(qc, tbar[1], tl[1]);
-      SpD P0[3], P1[3], R0[3], R1[3];
+  const int s0 = c_sgs0[sg], s1 = c_sgs1[sg], b0 = c_stb[s0], b1 = c_stb[s1];
+  const float sc = c_sgsc[sg];
+  float x0[3], x1[3];
+  sp_site(s.Q, s.X, s0, x0);
+  sp_site(s.Q, s.X, s1, x1);
+  // the pieces: (pa, ba, tangent index of pa or -1, pb, bb, tangent index of pb or -1)
+  float P[2][2][3];
+  int Bd[2][2], Tg[2][2], np = 1;
+  float t0[3], t1[3], p0l[3], p1l[3], xg[3], qg[4];
+  int bg = 0;
+  float wl = -1.f;
+  if (c_sgk[sg] != 0) wl = sp_wrap(s.Q, s.X, sg, x0, x1, t0, t1, p0l, p1l, xg, qg);
+  if (wl >= 0.f) {
+    bg = c_wgb[c_sgg[sg]];
+    np = 2;
+    for (int k = 0; k < 3; k++) { P[0][0][k] = x0[k]; P[0][1][k] = t0[k]; P[1][0][k] = t1[k]; P[1][1][k] = x1[k]; }
+    Bd[0][0] = b0; Bd[0][1] = bg; Bd[1][0] = bg; Bd[1][1] = b1;
+    Tg[0][0] = -1; Tg[0][1] = 0; Tg[1][0] = 1; Tg[1][1] = -1;
+  } else {
+    for (int k = 0; k < 3; k++) { P[0][0][k] = x0[k]; P[0][1][k] = x1[k]; }
+    Bd[0][0] = b0; Bd[0][1] = b1; Tg[0][0] = Tg[0][1] = -1;
+  }
+  float tbar[2][3] = {{0.f, 0.f, 0.f}, {0.f, 0.f, 0.f}};  // the tangent points' world cotangents (sliding part)
+  for (int pc = 0; pc < np; pc++) {
+    const float *pa = P[pc][0], *pb = P[pc][1];
+    const int ba = Bd[pc][0], bb = Bd[pc][1];
+    if (ba == bb) continue;
+    float u[3] = {pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]};
+    const float n = sqrtf(dot3(u, u));
+    const bool fix = n < SP_MINVAL;
+    if (fix) { u[0] = 1.f; u[1] = u[2] = 0.f; }
+    else for (int k = 0; k < 3; k++) u[k] /= n;
+    float ga[3], gb[3], pba[3] = {0.f, 0.f, 0.f}, pbb[3] = {0.f, 0.f, 0.f}, va[3], vb[3];
+    for (int k = 0; k < 3; k++) { gb[k] = sc * u[k]; ga[k] = -sc * u[k]; }
+    sp_end_bar(s, o, t, bb, pb, gb, w, pbb, vb);
+    sp_end_bar(s, o, t, ba, pa, ga, w, pba, va);
+    if (!fix) {  // u's cotangent sc (V_W(pb) - V_W(pa)) onto the ends
+      float ub[3] = {sc * (vb[0] - va[0]), sc * (vb[1] - va[1]), sc * (vb[2] - va[2])};
+      const float uu = dot3(u, ub);
       for (int k = 0; k < 3; k++) {
-        P0[k] = SpD(p0l[k]); P0[k].d[k] = 1.f;
-        P1[k] = SpD(p1l[k]); P1[k].d[3 + k] = 1.f;
+        const float db = (ub[k] - u[k] * uu) / n;
+        pbb[k] += db; pba[k] -= db;
       }
-      SpR side[3];
-      const int sd = c_sgsd[sg];
-      if (sd >= 0) {
-        float xs[3], sl[3];
-        sp_site(s.Q, s.X, sd, xs);
-        sp_tolocal(xg, qg, xs, sl);
-        for (int k = 0; k < 3; k++) side[k] = SpR(sl[k]);
-      }
-      const SpD wd = sp_wrap_local(P0, P1, sd >= 0 ? side : (const SpR*)nullptr, c_wgr[c_sgg[sg]], c_sgk[sg] == 2, R0,
-                                   R1);
-      if (wd.v >= 0.f) {
-        float l0[3], l1[3], g0[3], g1[3];
-        for (int c = 0; c < 3; c++) {
-          l0[c] = l1[c] = 0.f;
-          for (int k = 0; k < 3; k++) {
-            l0[c] += tl[0][k] * R0[k].d[c] + tl[1][k] * R1[k].d[c];
-            l1[c] += tl[0][k] * R0[k].d[3 + c] + tl[1][k] * R1[k].d[3 + c];
-          }
+    }
+    sp_pt_bar(s, o, bb, pb, pbb);
+    sp_pt_bar(s, o, ba, pa, pba);
+    if (Tg[pc][1] >= 0) for (int k = 0; k < 3; k++) tbar[Tg[pc][1]][k] += pbb[k];
+    if (Tg[pc][0] >= 0) for (int k = 0; k < 3; k++) tbar[Tg[pc][0]][k] += pba[k];
+  }
+  if (np == 2) {  // the tangent points' motion over the geom: through the sites' local coordinates p0l, p1l
+    float tl[2][3];
+    const float qc[4] = {qg[0], -qg[1], -qg[2], -qg[3]};
+    qrot(qc, tbar[0], tl[0]);
+    qrot(qc, tbar[1], tl[1]);
+    SpD P0[3], P1[3], R0[3], R1[3];
+    for (int k = 0; k < 3; k++) {
+      P0[k] = SpD(p0l[k]); P0[k].d[k] = 1.f;
+      P1[k] = SpD(p1l[k]); P1[k].d[3 + k] = 1.f;
+    }
+    SpR side[3];
+    const int sd = c_sgsd[sg];
+    if (sd >= 0) {
+      float xs[3], sl[3];
+      sp_site(s.Q, s.X, sd, xs);
+      sp_tolocal(xg, qg, xs, sl);
+      for (int k = 0; k < 3; k++) side[k] = SpR(sl[k]);
+    }
+    const SpD wd = sp_wrap_local(P0, P1, sd >= 0 ? side : (const SpR*)nullptr, c_wgr[c_sgg[sg]], c_sgk[sg] == 2, R0,
+                                 R1);
+    if (wd.v >= 0.f) {
+      float l0[3], l1[3], g0[3], g1[3];
+      for (int c = 0; c < 3; c++) {
+        l0[c] = l1[c] = 0.f;
+        for (int k = 0; k < 3; k++) {
+          l0[c] += tl[0][k] * R0[k].d[c] + tl[1][k] * R1[k].d[c];
+          l1[c] += tl[0][k] * R0[k].d[3 + c] + tl[1][k] * R1[k].d[3 + c];
         }
-        qrot(qg, l0, g0);  // the sites' world cotangents; the geom's body pays the opposite (p_l = R'(x - x_g))
-        qrot(qg, l1, g1);
-        float m0[3] = {-g0[0], -g0[1], -g0[2]}, m1[3] = {-g1[0], -g1[1], -g1[2]};
-        sp_pt_bar(s, b0, x0, g0);
-        sp_pt_bar(s, bg, x0, m0);
-        sp_pt_bar(s, b1, x1, g1);
-        sp_pt_bar(s, bg, x1, m1);
       }
+      qrot(qg, l0, g0);  // the sites' world cotangents; the geom's body pays the opposite (p_l = R'(x - x_g))
+      qrot(qg, l1, g1);
+      float m0[3] = {-g0[0], -g0[1], -g0[2]}, m1[3] = {-g1[0], -g1[1], -g1[2]};
+      sp_pt_bar(s, o, b0, x0, g0);
+      sp_pt_bar(s, o, bg, x0, m0);
+      sp_pt_bar(s, o, b1, x1, g1);
+      sp_pt_bar(s, o, bg, x1, m1);
     }
   }
 }
-// A5 / A6 (after adj_tendon, lane 0): the weights of the passive force, the actuators and the implicit damping / kv,
-// then the pose cotangents of d/dq [J . W] for every spatial tendon; s.tw zeroed for the next substep
+// A5 / A6 (after adj_tendon): the weights of the passive force, the actuators and the implicit damping / kv, a tendon per
+// lane, then the pose cotangents of d/dq [J . W], a path segment per lane; s.tw zeroed for the next substep
 __device__ __noinline__ void adj_spatial(Adj& s, int lane) {
   const float h = c_misc[0];
-  if (lane == 0)
-    for (int t = 0; t < NTEN; t++) {
-      if (c_tsgn[t] == 0) continue;
-      const unsigned char* d = c_tdof + KTEN * t;
-      const float* J = TS_J(t);
-      float* w = s.tw + KTEN * t;
-      const int nd = c_tnd[t];
-      float cl = 0.f;
-      for (int q = 0; q < nd; q++) cl += J[q] * s.lam[d[q]];
-      float cimp = 0.f;  // the implicit matrix's coefficient of J J' (damping, actuator kv)
+  for (int t = lane; t < NTEN; t += 32) {
+    if (c_tsgn[t] == 0) continue;
+    const unsigned char* d = c_tdof + KTEN * t;
+    const float* J = TS_J(t);
+    float* w = s.tw + KTEN * t;
+    const int nd = c_tnd[t];
+    float cl = 0.f;
+    for (int q = 0; q < nd; q++) cl += J[q] * s.lam[d[q]];
+    float cimp = 0.f;  // the implicit matrix's coefficient of J J' (damping, actuator kv)
 #if NTP > 0
-      for (int p = 0; p < NTP; p++) {
-        if (c_tpas[p] != t) continue;
-        float ke;
-        const float f = ten_passive_f(s.q, s.v, t, &ke);
-        for (int q = 0; q < nd; q++) w[q] += -f * s.lam[d[q]] + c_tdamp[t] * cl * s.v[d[q]];
-        if (TEN_IMPLICIT) cimp += c_tdamp[t];
-      }
-#endif
-      for (int k = 0; k < NTACT; k++) {
-        if (c_tat[k] != t) continue;
-        const int fl = s.tfl[k];
-        const float f = s.tfrc[k], lt = (fl & 1) ? 0.f : cl;
-        for (int q = 0; q < nd; q++) w[q] += -f * s.lam[d[q]] + c_takv[k] * (DK_ADJ_CLAMP_KV ? lt : cl) * s.v[d[q]];
-        if (SP_IMPLICIT && !(fl & 1)) cimp += c_takv[k];
-      }
-      if (cimp != 0.f)  // h c (y_i (J a_adv)_pat(i) + a_adv,i (J y)_pat(i)), y = -ny, a_adv = a - at
-        for (int q = 0; q < nd; q++) {
-          const int i = d[q];
-          float ja = 0.f, jy = 0.f;
-          for (int r = 0; r < nd; r++) {
-            const bool on = r <= q ? (c_tpat[KTEN * t + q] >> r) & 1u : (c_tpat[KTEN * t + r] >> q) & 1u;
-            if (on) { ja += J[r] * (s.a[d[r]] - s.at[d[r]]); jy -= J[r] * s.ny[d[r]]; }
-          }
-          w[q] += h * cimp * (-s.ny[i] * ja + (s.a[i] - s.at[i]) * jy);
-        }
-      sp_hvp(s, t);
-      for (int q = 0; q < KTEN; q++) w[q] = 0.f;
+    for (int p = 0; p < NTP; p++) {
+      if (c_tpas[p] != t) continue;
+      float ke;
+      const float f = ten_passive_f(s.q, s.v, t, &ke);
+      for (int q = 0; q < nd; q++) w[q] += -f * s.lam[d[q]] + c_tdamp[t] * cl * s.v[d[q]];
+      if (TEN_IMPLICIT) cimp += c_tdamp[t];
     }
+#endif
+    for (int k = 0; k < NTACT; k++) {
+      if (c_tat[k] != t) continue;
+      const int fl = s.tfl[k];
+      const float f = s.tfrc[k], lt = (fl & 1) ? 0.f : cl;
+      for (int q = 0; q < nd; q++) w[q] += -f * s.lam[d[q]] + c_takv[k] * (DK_ADJ_CLAMP_KV ? lt : cl) * s.v[d[q]];
+      if (SP_IMPLICIT && !(fl & 1)) cimp += c_takv[k];
+    }
+    if (cimp != 0.f)  // h c (y_i (J a_adv)_pat(i) + a_adv,i (J y)_pat(i)), y = -ny, a_adv = a - at
+      for (int q = 0; q < nd; q++) {
+        const int i = d[q];
+        float ja = 0.f, jy = 0.f;
+        for (int r = 0; r < nd; r++) {
+          const bool on = r <= q ? (c_tpat[KTEN * t + q] >> r) & 1u : (c_tpat[KTEN * t + r] >> q) & 1u;
+          if (on) { ja += J[r] * (s.a[d[r]] - s.at[d[r]]); jy -= J[r] * s.ny[d[r]]; }
+        }
+        w[q] += h * cimp * (-s.ny[i] * ja + (s.a[i] - s.at[i]) * jy);
+      }
+  }
+  __syncwarp();
+  SpBar o;
+  for (int b = 0; b < NB; b++) for (int k = 0; k < 3; k++) o.f[b][k] = o.t[b][k] = 0.f;
+  for (int sg = lane; sg < NSPSEG; sg += 32) sp_hvp(s, o, sg);
+  for (int b = 1; b < NB; b++)
+    for (int k = 0; k < 3; k++) {
+      const float f = warp_sum(o.f[b][k]), t = warp_sum(o.t[b][k]);
+      if (lane == (b & 31)) { s.fb[b][k] += f; s.tb[b][k] += t; }
+    }
+  __syncwarp();
+  for (int i = lane; i < NTEN * KTEN; i += 32) s.tw[i] = 0.f;
   __syncwarp();
 }
 """
@@ -1017,7 +1027,6 @@ PACK = (
      None),
     ("      for (int k = 0; k < KTEN; k++) J[k] = c[k];\n", "      for (int k = 0; k < c_tnd[t]; k++) J[k] = c[k];\n", 1),
     ("    for (int k = 0; k < KTEN; k++) J[k] = 0.f;\n", "    for (int k = 0; k < c_tnd[t]; k++) J[k] = 0.f;\n", 1),
-    ("      for (int q = 0; q < KTEN; q++) w[q] = 0.f;\n", "      for (int q = 0; q < c_tnd[t]; q++) w[q] = 0.f;\n", None),
 )
 
 
@@ -1039,7 +1048,7 @@ def compact(src, m):
         if (n is not None and k != n) or k == 0:
             raise RuntimeError(f"forest spatial (packed layout): {k} x {a!r}")
         src = src.replace(a, b)
-    for left in ("NTEN * KTEN", "NTEN + KTEN", "tw + KTEN", "k < KTEN; k++) J[k]", "q < KTEN; q++) w[q]"):
+    for left in ("NTEN * KTEN", "NTEN + KTEN", "tw + KTEN", "k < KTEN; k++) J[k]"):
         if left in src:
             raise RuntimeError(f"forest spatial (packed layout): {left!r} left in the text")
     return src

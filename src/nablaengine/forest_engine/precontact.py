@@ -8,11 +8,12 @@ separated.
 
 MJX only collides the max_geom_pairs pairs of a group (geom types, meshes, condim; not planes) with the closest bounding
 spheres, and gives rows only to the max_contact_points closest contacts of a condim, the touching ones included. The same
-culling (None: none) selects the contacts here.
+culling (None: none) selects the contacts here. Where the contacts with a plane may already fill a condim's, they are found
+first, and the pairs too far apart to have closer ones are not searched (pre_near).
 
-A box or mesh pair that already touches is searched without the width (core_faces), which finds the final EPA face of the
-forward. The table also holds that face for the record's contacts, the culled ones included, so that the adjoint does not
-search for it again.
+The convex pairs are searched without the width (core_faces), which finds the final EPA face of the forward for touching
+boxes and meshes. The table also holds that face for the record's contacts, the culled ones included, so that the adjoint
+does not search for it again.
 """
 import re
 
@@ -43,6 +44,9 @@ struct PreS {
   int key[PRE_MAXCON];  // pair << 5 | slot
   float pos[PRE_MAXCON], row[PRE_MAXCON][9];  // the impedance position; the point, the normal, the first tangent
   unsigned char kept[PRE_MAXCON];
+#if PRE_NFIRST
+  float far[7];  // per condim (pre_near)
+#endif
 };
 #if PRE_CULLED
 __shared__ bool s_face_only[32];  // the lane's pair is a culled one, searched for its face
@@ -65,6 +69,21 @@ __device__ __forceinline__ bool add_contact(PreS& s, int pair, int slot, float d
   return true;
 }
 
+// the gap of a pair's bounding spheres, as an impedance position (pos): at most that of its contacts
+__device__ __forceinline__ float pre_gap(const PreS& s, int pr) {
+  const int g1 = PG1(pr), g2 = PG2(pr);
+  const float d[3] = {s.gx[g2][0] - s.gx[g1][0], s.gx[g2][1] - s.gx[g1][1], s.gx[g2][2] - s.gx[g1][2]};
+  return sqrtf(dot3(d, d)) - (c_grbound[g1] + c_grbound[g2]) - PMARGIN(pr);
+}
+// contact c's place among the n found of its condim, the closest first
+__device__ int pre_rank(const PreS& s, int c, int n) {
+  const int dim = PDIM(s.key[c] >> 5);
+  int rank = 0;
+  for (int o = 0; o < n; o++)
+    rank += PDIM(s.key[o] >> 5) == dim && (s.pos[o] < s.pos[c] || (s.pos[o] == s.pos[c] && s.key[o] < s.key[c]));
+  return rank;
+}
+
 // the candidate pairs: those of the groups that are not culled, then each culled group's PRE_KEEP with the closest
 // bounding spheres, in reach
 __device__ int pre_candidates(PreS& s, int lane) {
@@ -74,11 +93,7 @@ __device__ int pre_candidates(PreS& s, int lane) {
   for (int g = 0; g < PRE_NGROUP; g++) {
     const int a = c_pre_start[g], m = c_pre_start[g + 1] - a;
     float gap[(PRE_GROUP_MAX + 31) / 32];
-    for (int h = 0; lane + 32 * h < m; h++) {
-      const int pr = c_pre_group[a + lane + 32 * h], g1 = PG1(pr), g2 = PG2(pr);
-      const float d[3] = {s.gx[g2][0] - s.gx[g1][0], s.gx[g2][1] - s.gx[g1][1], s.gx[g2][2] - s.gx[g1][2]};
-      gap[h] = sqrtf(dot3(d, d)) - (c_grbound[g1] + c_grbound[g2]) - PMARGIN(pr);
-    }
+    for (int h = 0; lane + 32 * h < m; h++) gap[h] = pre_gap(s, c_pre_group[a + lane + 32 * h]);
     for (int k = 0; k < PRE_KEEP; k++) {
       int at = -1;
       float v = 0.f;  // (gaps in reach are < 0)
@@ -97,6 +112,29 @@ __device__ int pre_candidates(PreS& s, int lane) {
 #endif
   return n;
 }
+
+#if PRE_NFIRST
+// drops the candidates after the first PRE_NFIRST (collided: the plane pairs) with no contact among the PRE_POINTS closest
+// of their condim: their bounding spheres are farther apart than the PRE_POINTS-th closest one found. Returns the count left
+__device__ int pre_near(PreS& s, int n, int lane) {
+  const int nc = uniform_int(min(s.ncon, PRE_MAXCON), 10);
+  for (int d = lane; d < 7; d += 32) s.far[d] = 1e30f;
+  __syncwarp();
+  for (int c = lane; c < nc; c += 32)
+    if (pre_rank(s, c, nc) == PRE_POINTS - 1) s.far[PDIM(s.key[c] >> 5)] = s.pos[c];
+  __syncwarp();
+  int left = PRE_NFIRST;
+  for (int i0 = PRE_NFIRST; i0 < n; i0 += 32) {
+    const int i = i0 + lane, pair = i < n ? s.cand[i] : 0;
+    const bool near = i < n && pre_gap(s, pair) <= s.far[PDIM(pair)];
+    const unsigned b = __ballot_sync(0xffffffffu, near);
+    if (near) s.cand[left + __popc(b & ((1u << lane) - 1u))] = pair;
+    left += __popc(b);
+    __syncwarp();
+  }
+  return left;
+}
+#endif
 
 #if PRE_CULLED
 // the box and mesh pairs of the record's contacts (con: sorted by pair) that are not among the n candidates, after them;
@@ -123,13 +161,7 @@ __device__ int pre_culled(PreS& s, const float* con, int n, int lane) {
 // which does not depend on the order the lanes found them in
 __device__ __forceinline__ void pre_table(PreS& s, float width, float* t, int lane) {
   const int n = uniform_int(min(s.ncon, PRE_MAXCON), 10);
-  for (int c = lane; c < n; c += 32) {
-    const int dim = PDIM(s.key[c] >> 5);
-    int rank = 0;
-    for (int o = 0; o < n; o++)
-      rank += PDIM(s.key[o] >> 5) == dim && (s.pos[o] < s.pos[c] || (s.pos[o] == s.pos[c] && s.key[o] < s.key[c]));
-    s.kept[c] = rank < PRE_POINTS && s.pos[c] >= -width;
-  }
+  for (int c = lane; c < n; c += 32) s.kept[c] = pre_rank(s, c, n) < PRE_POINTS && s.pos[c] >= -width;
   __syncwarp();
   int nk = 0;
   for (int c = lane; c < n; c += 32) {
@@ -171,7 +203,7 @@ __global__ void __launch_bounds__(32) k_precontact(int nw, int nsub, const float
     }
     __syncwarp();
     int n = rows[q] = pre_candidates(s, lane);
-#if PRE_CULLED
+#if PRE_CULLED && !PRE_NFIRST
     __syncwarp();
     n = pre_culled(s, tape + (size_t)r * REC_WORDS + OFF_CON, n, lane);
 #endif
@@ -179,30 +211,42 @@ __global__ void __launch_bounds__(32) k_precontact(int nw, int nsub, const float
     if (q == 0) first = total;
     __syncwarp();
   }
-  for (int i = lane; i < total; i += 32) {
-    const int q = PRE_PACK > 1 && i >= first, at = q ? i - first : i, pair = sh[q].cand[at];
-    if (PRE_PACK > 1) s_width[lane] = width[q];
-    if (PFROZEN(pair)) continue;
+#pragma unroll 1
+  for (int begin = 0, end = PRE_NFIRST ? PRE_NFIRST : total; begin < end; begin = end, end = total) {
+#if PRE_NFIRST
+    if (begin) {  // (a warp has one record: PRE_PACK)
+      total = rows[0] = pre_near(sh[0], total, lane);
 #if PRE_CULLED
-    s_face_only[lane] = at >= rows[q];
+      total = pre_culled(sh[0], tape + (size_t)r0 * REC_WORDS + OFF_CON, total, lane);
+#endif
+      end = total;
+    }
+#endif
+    for (int i = begin + lane; i < end; i += 32) {
+      const int q = PRE_PACK > 1 && i >= first, at = q ? i - first : i, pair = sh[q].cand[at];
+      if (PRE_PACK > 1) s_width[lane] = width[q];
+      if (PFROZEN(pair)) continue;
+#if PRE_CULLED
+      s_face_only[lane] = at >= rows[q];
 #endif
 #if PRE_FACE_CONTACTS
-    s_face[lane][0] = 0u;
-    collide_pair(sh[q], pair);
-    if (!s_face[lane][0]) continue;
-    const float* con = tape + (size_t)(r0 + q) * REC_WORDS + OFF_CON;
-    for (int c = 0; c < PRE_FACE_CONTACTS; c++) {  // (the pair's contacts in the record)
-      const unsigned e = __float_as_uint(con[c]);
-      if (e == TAPE_CON_NONE) break;
-      if ((e & 0xFFFFu) != (unsigned)pair) continue;
-      float* t = table_of(q) + PRE_FACES + PRE_FACE_WORDS * c;
-      for (int k = 0; k < PRE_FACE_WORDS; k++) t[k] = __uint_as_float(s_face[lane][k]);
-    }
+      s_face[lane][0] = 0u;
+      collide_pair(sh[q], pair);
+      if (!s_face[lane][0]) continue;
+      const float* con = tape + (size_t)(r0 + q) * REC_WORDS + OFF_CON;
+      for (int c = 0; c < PRE_FACE_CONTACTS; c++) {  // (the pair's contacts in the record)
+        const unsigned e = __float_as_uint(con[c]);
+        if (e == TAPE_CON_NONE) break;
+        if ((e & 0xFFFFu) != (unsigned)pair) continue;
+        float* t = table_of(q) + PRE_FACES + PRE_FACE_WORDS * c;
+        for (int k = 0; k < PRE_FACE_WORDS; k++) t[k] = __uint_as_float(s_face[lane][k]);
+      }
 #else
-    collide_pair(sh[q], pair);
+      collide_pair(sh[q], pair);
 #endif
+    }
+    __syncwarp();
   }
-  __syncwarp();
 #pragma unroll 1
   for (int q = 0; q < nr; q++) pre_table(sh[q], width[q], table_of(q), lane);
 }
@@ -241,34 +285,42 @@ def run_time_width(src):
 _CORE = (
     ("GJKResult& r,\n                             f3* gn, CyRec* rec, bool use) {\n",
      "GJKResult& r,\n                             f3* gn, CyRec* rec, bool use, Polytope& pt, int* core) {\n"),
+    ("  const bool hnm = ((fc1 && fc2) || (g1.type == 2 && fc2) || (fc1 && g2.type == 2)) && (om1 > 0.f || om2 > 0.f);\n",
+     "  const bool hnm = om1 > 0.f || om2 > 0.f;  // (forest_engine.precontact: every pair)\n"),
     ("    g1.size = s1; g2.size = s2; g1.margin = om1; g2.margin = om2;\n  }\n",
-     "    if (is_discrete(g1.type, g2.type) && r.dim > 1 && !r.separated) *core = cy_epa_phase(tol, r, g1, g2, pt);\n"
-     "    g1.size = s1; g2.size = s2; g1.margin = om1; g2.margin = om2;\n    if (*core > -1) return true;\n  }\n"),
+     "    g1.size = s1; g2.size = s2;  // (forest_engine.precontact: touching, still without the margin)\n"
+     "    if (g1.type > 2 && g2.type > 2 && r.dim > 1 && !r.separated) *core = cy_epa_phase(tol, r, g1, g2, pt);\n"
+     "    if (*core > -1 && is_discrete(g1.type, g2.type)) {\n"
+     "      int fv[3];\n      unsigned f1 = 1u << 30, f2 = 0u;\n      bool fits = true;\n"
+     "      face_verts(pt.face[*core], fv);\n"
+     "      for (int k = 0; k < 3; k++) {\n"
+     "        const int a = pt.vidx[2 * fv[k]], b = pt.vidx[2 * fv[k] + 1];\n"
+     "        fits = fits && a < 1024 && b < 1024;\n"
+     "        f1 |= (unsigned)a << 10 * k; f2 |= (unsigned)b << 10 * k;\n      }\n"
+     "      s_face[threadIdx.x][0] = fits ? f1 : 0u; s_face[threadIdx.x][1] = f2;\n    }\n"
+     "    if (*core > -1 && pt.face_norm2[*core] > PRE_DEPTH2) return true;\n    *core = -1;\n"
+     "    g1.margin = t_fmin(om1, PRE_ROUND); g2.margin = t_fmin(om2, PRE_ROUND);\n  }\n"),
     ("  const bool needs_epa = face_rec || cy_gjk_phase(tol, CY_GJK_ITERATIONS, g1, g2, &dist, &x1, &x2, r, &gn, rec, "
      "use);\n",
-     "  int core = -1;  // (forest_engine.precontact: a touching pair's face without the margin)\n"
+     "  int core = -1;  // (forest_engine.precontact: the face found without the margin)\n"
+     "  const real full = g1.margin;\n"
      "  const bool needs_epa = face_rec || cy_gjk_phase(tol, CY_GJK_ITERATIONS, g1, g2, &dist, &x1, &x2, r, &gn, rec, use,\n"
      "                                                  pt, &core);\n"),
     ("    midx = face_rec ? ", "    midx = core > -1 ? core : face_rec ? "),
     ("      else dist = epa_witness(pt, midx, &x1, &x2);\n",
      "      else dist = epa_witness(pt, midx, &x1, &x2);\n"
-     "      if (core > -1) {  // (the margin moves the closest points along their normal)\n"
-     "        const f3 h = 0.5f * g1.margin * nz3(x1 - x2);\n"
-     "        x1 = x1 + h; x2 = x2 - h; dist = dist - g1.margin;\n"
-     "        int fv[3];\n        unsigned f1 = 1u << 30, f2 = 0u;\n        bool fits = true;\n"
-     "        face_verts(pt.face[core], fv);\n"
-     "        for (int k = 0; k < 3; k++) {\n"
-     "          const int a = pt.vidx[2 * fv[k]], b = pt.vidx[2 * fv[k] + 1];\n"
-     "          fits = fits && a < 1024 && b < 1024;\n"
-     "          f1 |= (unsigned)a << 10 * k; f2 |= (unsigned)b << 10 * k;\n        }\n"
-     "        s_face[threadIdx.x][0] = fits ? f1 : 0u; s_face[threadIdx.x][1] = f2;\n      }\n"))
+     "      const real rest = full - g1.margin;  // (the rest of the margin moves the closest points along their normal)\n"
+     "      const f3 h = 0.5f * rest * nz3(x1 - x2);\n"
+     "      x1 = x1 + h; x2 = x2 - h; dist = dist - rest;\n"
+     "      g1.margin = g2.margin = full;\n"))
 
 
 def core_faces(src):
-    """The engine text (run_time_width) whose touching box and mesh pairs run GJK and EPA without the margin, then moved
-    out by it: rounding the shapes keeps the closest points' normal, and the search over their vertices ends sooner than
-    the one over the rounded ones. Each lane leaves its last pair's face in s_face (word 0 0: none): the features of its
-    three vertex pairs, 10 bits each, geom 1's with bit 30, then geom 2's."""
+    """The engine text (run_time_width) whose convex pairs run GJK and EPA without the margin and are then moved out by it:
+    rounding the shapes keeps the closest points' normal, but EPA would not converge on shapes that a large width makes
+    almost spheres. A touching pair without a face that way (deep spheres and capsules, depths below 10 um) takes a
+    margin of at most PRE_ROUND. Each lane leaves its last box or mesh pair's face in s_face (word 0 0: none): the
+    features of its three vertex pairs, 10 bits each, geom 1's with bit 30, then geom 2's."""
     n = src.count(" int cy_epa_phase(")
     if not n:
         return src
@@ -277,7 +329,8 @@ def core_faces(src):
             raise RuntimeError(f"forest_engine.precontact: anchor found {src.count(a)} times (expected {n}): {a[:90]!r}")
         src = src.replace(a, b)
     width = "#define PRE_LANE_WIDTH "
-    return src.replace(width, "__shared__ unsigned s_face[32][2];  // (forest_engine.precontact.core_faces)\n" + width, 1)
+    return src.replace(width, "#define PRE_ROUND 1e-3f    // (core_faces: metres)\n#define PRE_DEPTH2 1e-10f  // (its square)\n"
+                              "__shared__ unsigned s_face[32][2];\n" + width, 1)
 
 
 def has_faces(m):
@@ -298,6 +351,20 @@ def groups(m, max_geom_pairs=None):
             by_key.setdefault(key, []).append(p)
     keep += [p for g in by_key.values() if len(g) <= max_geom_pairs for p in g]
     return sorted(keep), [g for g in by_key.values() if len(g) > max_geom_pairs]
+
+
+def plane_first(m, keep, culled, candidates, max_contact_points=None):
+    """(keep with its plane pairs first, their number): collided ahead of the others, which they can rule out (pre_near)
+    where the plane pairs of a condim may find all of its max_contact_points; else (keep, 0), also for candidates that a
+    warp collides at once."""
+    if candidates <= 32:
+        return keep, 0
+    plane = [p for p in keep if G.mjGEOM_PLANE in margin.pair_types(m, p)]
+    rest = [p for p in keep if p not in plane]
+    for d in {int(m.pair_dim[p]) for p in rest + [p for g in culled for p in g]}:
+        if max_contact_points and sum(_contacts(m, p) for p in plane if m.pair_dim[p] == d) >= max_contact_points:
+            return plane + rest, len(plane)
+    return keep, 0
 
 
 def capacity(m, max_geom_pairs=None, max_contact_points=None):
@@ -327,16 +394,19 @@ def kernel(m, max_geom_pairs=None, max_contact_points=None, faces=0):
         raise ValueError(f"precontact rows: up to {table} separated contacts, more than {MAX_TABLE}: cull them with "
                          "max_geom_pairs and max_contact_points")
     keep, culled = groups(m, max_geom_pairs)
+    candidates = len(keep) + len(culled) * (max_geom_pairs or 0)
+    keep, first = plane_first(m, keep, culled, candidates, max_contact_points)
     arr = lambda name, x: f"__device__ const int {name}[{max(len(x), 1)}] = {{{', '.join(map(str, x)) or 0}}};\n"
     defines = {
         "PRE_NALL": len(keep), "PRE_NGROUP": len(culled), "PRE_KEEP": max_geom_pairs or 0,
-        "PRE_GROUP_MAX": max(map(len, culled), default=0), "PRE_NCAND": len(keep) + len(culled) * (max_geom_pairs or 0),
+        "PRE_GROUP_MAX": max(map(len, culled), default=0), "PRE_NCAND": candidates,
         "PRE_MAXCON": found, "PRE_POINTS": found if max_contact_points is None else max_contact_points,
         "PRE_TABLE_WORDS": soft_adjoint.table_words(table, faces), "PRE_FACES": soft_adjoint.table_words(table),
-        "PRE_FACE_CONTACTS": faces, "PRE_CULLED": faces if culled else 0,
+        "PRE_FACE_CONTACTS": faces, "PRE_CULLED": faces if culled or first else 0,
+        "PRE_NFIRST": first,
         "PRE_FACE_WORDS": soft_adjoint.FACE_WORDS, "PRE_HEAD_WORDS": soft_adjoint.HEAD_WORDS,
         "PRE_ROW_WORDS": soft_adjoint.ROW_WORDS, "PRE_PARAMS": soft_adjoint.PARAMS, "PRE_WIDTH": 6}
-    defines["PRE_PACK"] = 2 if 2 * defines["PRE_NCAND"] <= 32 else 1
+    defines["PRE_PACK"] = 2 if 2 * candidates <= 32 else 1
     text = "".join(f"#define {k} {v}\n" for k, v in defines.items())
     text += arr("c_pre_all", keep) + arr("c_pre_group", [p for g in culled for p in g])
     text += arr("c_pre_start", np.cumsum([0] + [len(g) for g in culled]).tolist())
