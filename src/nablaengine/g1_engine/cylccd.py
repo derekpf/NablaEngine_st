@@ -587,11 +587,11 @@ __device__ int cy_multicontact(CyBuf& mb, const Polytope& pt, int fidx, f3 x1, f
 
 ENTRY = r"""
 // ------------------------------------------------------------- the pair (3.17's ccd_kernel; margin, gap 0)
-// The adjoint's record (CyRec, g1_engine.cylccd): every branch of the pair reads only values, which the D1 replays
-// share bit for bit with the RF replay, so a D1 replay's tangents are those of the straight-line program the RF replay
+// The adjoint's record (CyRec, g1_engine.cylccd): every branch of the pair reads only values, which the DN replays
+// share bit for bit with the RF replay, so a DN replay's tangents are those of the straight-line program the RF replay
 // ran. With supports at discrete features (box and mesh vertices, the shrunk sphere's centre and capsule's segment
 // ends) the outputs depend on the poses only through the final EPA face's three vertex pairs (kind 1: the deep path)
-// or the shrunk shapes' final GJK simplex (kind 2: the inflated path); a D1 replay with the record rebuilds those from
+// or the shrunk shapes' final GJK simplex (kind 2: the inflated path); a DN replay with the record rebuilds those from
 // their recorded features and runs the forward's own code from there (attach_face and epa_witness, or cv_gjk's last
 // subdistance; then the multicontact and the assembly), without the searches. Smooth supports (the cylinder's rim, the
 // full sphere and capsule) record kind 0: the full replay.
@@ -667,9 +667,18 @@ __device__ int cy_face_rec(const CyRec& rc, CGeom& g1, CGeom& g2, Polytope& pt) 
     pt.vert[2 * rc.fv[k]] = cy_vertex(g1, rc.v1[k]); pt.vidx[2 * rc.fv[k]] = rc.v1[k];
     pt.vert[2 * rc.fv[k] + 1] = cy_vertex(g2, rc.v2[k]); pt.vidx[2 * rc.fv[k] + 1] = rc.v2[k];
   }
+  pt.nface = 0;
   pt.center = mk3(rc.c[0], rc.c[1], rc.c[2]);
   attach_face(pt, rc.n, rc.fv[0], rc.fv[1], rc.fv[2]);
   return rc.n;
+}
+// EPA from the GJK result r: the closest face's index in pt; -1: none, -2: the origin on the boundary (not penetrating)
+__device__ int cy_epa_phase(float tol, GJKResult& r, CGeom& g1, CGeom& g2, Polytope& pt) {
+  pt.nface = 0; pt.nvert = 0; pt.nhorizon = 0; pt.status = 0;
+  if (r.dim == 2) { polytope2(pt, r, g1, g2); if (pt.status == -1) r.dim = 3; }
+  else if (r.dim == 4) { polytope4(pt, r); if (pt.status == -1) r.dim = 3; }
+  if (r.dim == 3) { pt.nface = 0; pt.nvert = 0; pt.nhorizon = 0; polytope3(pt, r, g1, g2); }
+  return pt.status ? -2 : cv_epa(tol, CY_EPA_ITERATIONS, pt, g1, g2, is_discrete(g1.type, g2.type));
 }
 // gjk_phase: true when EPA is needed; dist, x1, x2 otherwise the result (r.dim 0: no simplex for the multicontact);
 // gn: the shrunk shapes' direction of an inflated contact (CLEAN_NORMAL)
@@ -730,20 +739,15 @@ __device__ void cy_pair(CGeom g1, CGeom g2, Sink& o, CyRec* rec, bool use) {
   GJKResult r;
   float dist;
   f3 x1, x2, gn = mk3(0.f, 0.f, 0.f);
-  const bool needs_epa = face_rec || cy_gjk_phase(tol, CY_GJK_ITERATIONS, g1, g2, &dist, &x1, &x2, r, &gn, rec, use);
   Polytope pt;
-  pt.nface = 0; pt.nvert = 0; pt.nhorizon = 0; pt.status = 0;
+  const bool needs_epa = face_rec || cy_gjk_phase(tol, CY_GJK_ITERATIONS, g1, g2, &dist, &x1, &x2, r, &gn, rec, use);
   int midx = -1, efid = -1, tsrc = needs_epa ? 0 : 2;  // the normal's tangent: 0 the EPA face (efid), 1 the clip,
   // 2 GJK's direction
   if (needs_epa) {
-    if (face_rec) {}  // (the polytope from the record, below)
-    else if (r.dim == 2) { polytope2(pt, r, g1, g2); if (pt.status == -1) r.dim = 3; }
-    else if (r.dim == 4) { polytope4(pt, r); if (pt.status == -1) r.dim = 3; }
-    if (!face_rec && r.dim == 3) { pt.nface = 0; pt.nvert = 0; pt.nhorizon = 0; polytope3(pt, r, g1, g2); }
-    if (pt.status) {
-      dist = r.dist; x1 = r.x1; x2 = r.x2;  // (the origin on the boundary: not penetrating)
+    midx = face_rec ? cy_face_rec(*rec, g1, g2, pt) : cy_epa_phase(tol, r, g1, g2, pt);
+    if (midx == -2) {
+      dist = r.dist; x1 = r.x1; x2 = r.x2; midx = -1;
     } else {
-      midx = face_rec ? cy_face_rec(*rec, g1, g2, pt) : cv_epa(tol, CY_EPA_ITERATIONS, pt, g1, g2, is_discrete(g1.type, g2.type));
       if (midx == -1) dist = CV_FLOAT_MAX;
       else dist = epa_witness(pt, midx, &x1, &x2);
       efid = midx;
@@ -803,16 +807,12 @@ __device__ void cy_pair(CGeom g1, CGeom g2, Sink& o, CyRec* rec, bool use) {
 def instantiate(ns, real):
     """core_text() + MULTI + ENTRY over scalar type real in namespace ns, with its sink (dist, pos, normal, frame) and
     make_frame (step.py's arithmetic without the explicit roundings: the same function); cy_clean(nv, tn): nv, with
-    tn's tangent (sign matched) when real is D1 or DN (dual.dn_device: CY_NT tangents)."""
+    tn's tangents (sign matched) when real is DN (dual.dn_device: CY_NT of them)."""
     c16, s16 = _cs16()
     body = core_text() + MULTI.replace("@COS16@", c16).replace("@SIN16@", s16) + ENTRY
     body = re.sub(r"\bfloat\b", "real", body)
     body = re.sub(r"\b(fabs|sqrt|fmin|fmax)f\(", r"t_\1(", body)
     clean = ("__device__ __forceinline__ f3 cy_clean(f3 nv, f3 tn) {  // (CLEAN_NORMAL)\n"
-             "  const int sg = (nv.x * tn.x + nv.y * tn.y + nv.z * tn.z).v < 0.f ? -1 : 1;\n"
-             "  nv.x.d = sg * tn.x.d; nv.y.d = sg * tn.y.d; nv.z.d = sg * tn.z.d;\n  return nv;\n}\n"
-             if real == "D1" else
-             "__device__ __forceinline__ f3 cy_clean(f3 nv, f3 tn) {  // (CLEAN_NORMAL; each tangent as D1's)\n"
              "  const int sg = (nv.x * tn.x + nv.y * tn.y + nv.z * tn.z).v < 0.f ? -1 : 1;\n"
              "  DN_SIGNED_TANGENTS(nv.x, sg, tn.x); DN_SIGNED_TANGENTS(nv.y, sg, tn.y); DN_SIGNED_TANGENTS(nv.z, sg, tn.z);\n"
              "  return nv;\n}\n"
@@ -863,13 +863,13 @@ __device__ __forceinline__ void sink_put(Sink& o, int slot, real dist, f3 pc, co
             return f"__device__ {'__noinline__' if mt.group(2) in outl else ''} {mt.group(1)}{mt.group(2)}("
         body = re.sub(r"^__device__ (?!__)([\w:]+[ *&]+)(\w+)\(", mark, body, flags=re.M)
         if n[0] != len(outl):
-            raise RuntimeError("cylccd.instantiate: not every out-of-line function of the D1 instance found")
+            raise RuntimeError("cylccd.instantiate: not every out-of-line function of the DN instance found")
     return ((head + body + tail).replace("@NS@", ns).replace("@REAL@", real)
             .replace("@VAL@", "x" if real == "float" else "x.v"))
 
 
 GLOBAL = r"""
-// convex pairs with a cylinder (g1_engine.cylccd): the forward over RF (cycr), the adjoint's replay over D1 (cycd)
+// convex pairs with a cylinder (g1_engine.cylccd): the forward over RF (cycr), the adjoint's replay over DN (cycd)
 @CSINK@
 template <class R>
 __device__ __forceinline__ void cyc_geom(int t, const float* p, const float* M, const float* s, R* P, R* Q, R* S) {
@@ -929,13 +929,71 @@ FWD = """  if """ + COND + """ {  // convex pairs with a cylinder (g1_engine.cyl
 """
 
 ADJ_FN = r"""
+// cy_pair over DN with the tangents along the directions j0 .. j0 + CY_NT - 1 of geom 2's pose: its position, then its
+// rotation about the world axes about its centre (the rotation's columns turn with it)
+__device__ __noinline__ void cyc_tangents(int t1, int g1, const float* p1, const float* q1, const float* s1, int t2, int g2,
+                                          const float* p2, const float* q2, const float* s2, int j0, CyRec* rec,
+                                          cycd::Sink& d) {
+  float R1[9], R2[9];
+  quat2mat(q1, R1);
+  quat2mat(q2, R2);
+  DN P1[3], Q1[9], S1[3], P2[3], Q2[9], S2[3];
+  cyc_geom<DN>(t1, p1, R1, s1, P1, Q1, S1);
+  cyc_geom<DN>(t2, p2, R2, s2, P2, Q2, S2);
+  for (int k = 0; k < CY_NT; k++) {
+    const int j = j0 + k;
+    if (j < 3) { DN_D(P2[j], k) = 1.f; continue; }
+    float ea[3] = {0.f, 0.f, 0.f};
+    ea[j - 3] = 1.f;
+    for (int cc = 0; cc < 3; cc++) {  // d col = e x col
+      float col[3] = {R2[cc], R2[3 + cc], R2[6 + cc]}, dc[3];
+      cross(ea, col, dc);
+      for (int r = 0; r < 3; r++) DN_D(Q2[3 * r + cc], k) = dc[r];
+    }
+  }
+  cycd::cy_pair(cyc_cgeom<cycd::CGeom, DN>(t1, g1, P1, Q1, S1), cyc_cgeom<cycd::CGeom, DN>(t2, g2, P2, Q2, S2), d, rec,
+                rec != nullptr);
+}
+// contact `slot` of d (-1: none), and tangent k of cr . (dist, pos, nrm) at its contact c
+__device__ __forceinline__ int cyc_find(const int* slots, int n, int slot) {
+  int c = -1;
+  for (int i = 0; i < n; i++) if (slots[i] == slot) c = i;
+  return c;
+}
+__device__ __forceinline__ float cyc_dot(const cycd::Sink& d, int c, const float* cr, int k) {
+  float g = cr[0] * DN_D(d.dist[c], k);
+  for (int t = 0; t < 3; t++) g += cr[1 + t] * DN_D(d.pos[c][t], k) + cr[4 + t] * DN_D(d.nrm[c][t], k);
+  return g;
+}
+// geom 1's pose cotangents gb[0..5] from geom 2's, gb[6..11]: with both geoms a contact's point and normal move rigidly,
+// and its distance not at all
+__device__ __forceinline__ void cyc_geom1(const float* p1, const float* p2, const float* pos, const float* nrm,
+                                          const float* cr, float* gb) {
+  const float r[3] = {pos[0] - p1[0], pos[1] - p1[1], pos[2] - p1[2]}, e[3] = {p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]};
+  float u[3], v[3], w[3];
+  cross(r, cr + 1, u);
+  cross(nrm, cr + 4, v);
+  cross(e, gb + 6, w);
+  for (int k = 0; k < 3; k++) { gb[k] = cr[1 + k] - gb[6 + k]; gb[3 + k] = u[k] + v[k] - w[k] - gb[9 + k]; }
+}
+// geom 2's pose cotangents g[6] of contact `slot`, cr = (d bar, p bar, n bar); rec (null: each pass searches): cy_pair's
+__device__ __noinline__ void cyc_geom2(int t1, int g1, const float* p1, const float* q1, const float* s1, int t2, int g2,
+                                       const float* p2, const float* q2, const float* s2, int slot, const float* cr,
+                                       CyRec* rec, float* g) {
+  for (int j0 = 0; j0 < 6; j0 += CY_NT) {
+    cycd::Sink d;
+    cyc_tangents(t1, g1, p1, q1, s1, t2, g2, p2, q2, s2, j0, rec, d);
+    const int c = cyc_find(d.slot, d.n, slot);  // (always one: the replay's values are the forward's bits)
+    for (int k = 0; k < CY_NT; k++) g[j0 + k] = c < 0 ? 0.f : cyc_dot(d, c, cr, k);
+  }
+}
 // the forward's contact `slot` of a convex pair with a cylinder (dist, pos, fr: its bits) and, with cot, its VJP onto
-// the geoms' poses gb (g1_engine.cylccd): the pair replayed over D1 once per pose direction of each geom (position;
-// rotation about the world axes about the geom's centre: the rotation's columns turn with it). Returns -1 when the
-// slot is not a contact. rec (may be null): the contact's record on this lane (CyRec; kind -1 before the replay):
-// the replay fills it (the search's discrete choices, checked to reproduce the forward's contacts bit for bit over
+// the geoms' poses gb (g1_engine.cylccd): the pair replayed over DN along geom 2's pose directions, CY_NT per pass
+// (cyc_geom2), which give geom 1's (cyc_geom1). Returns -1 when the slot is not a contact. rec (may be null): the
+// contact's record on this lane (CyRec; before the replay kind -1, or 1 with the forward's final EPA face, which the
+// replay then does not search for): the replay fills it (the search's discrete choices, checked to reproduce the forward's contacts bit for bit over
 // RF, else kind 0, and the slot's dist, pos, frame); a call with cot after the replay on the lane does not replay
-// again, and with kind 1 or 2 the D1 replays rebuild the final EPA face or GJK simplex from it instead of searching
+// again, and with kind 1 or 2 the DN replays rebuild the final EPA face or GJK simplex from it instead of searching
 __device__ __noinline__ int cyc_adj(int t1, const float* p1, const float* q1, const float* s1, int t2, const float* p2,
                                     const float* q2, const float* s2, int slot, const float* cot, float* gb,
                                     float* dist, float* pos, float* fr, CyRec* rec) {
@@ -948,23 +1006,31 @@ __device__ __noinline__ int cyc_adj(int t1, const float* p1, const float* q1, co
     for (int k = 0; k < 9; k++) fr[k] = rec->fr[k];
   } else {
     CSink o;
+    int c = -1;
 #if CY_REC
-    cyc_pair_x(t1, g1, p1, q1, s1, t2, g2, p2, q2, s2, o, rec, false);
+    const bool given = rec->kind == 1;  // (the forward's final face from the caller: no search)
+    if (given) {
+      cyc_pair_x(t1, g1, p1, q1, s1, t2, g2, p2, q2, s2, o, rec, true);
+      c = cyc_find(o.slot, o.n, slot);
+    }
+    const bool search = c < 0;
+    if (search) {
+      cyc_pair_x(t1, g1, p1, q1, s1, t2, g2, p2, q2, s2, o, rec, false);
+      c = cyc_find(o.slot, o.n, slot);
+    }
 #else
     cyc_pair_r(t1, g1, p1, q1, s1, t2, g2, p2, q2, s2, o);
     rec->kind = 0;
+    c = cyc_find(o.slot, o.n, slot);
 #endif
-    int c = -1;
-    for (int i = 0; i < o.n; i++) if (o.slot[i] == slot) c = i;
     if (c < 0) { rec->kind = -1; return -1; }
     *dist = o.dist[c];
     for (int k = 0; k < 3; k++) pos[k] = o.pos[c][k];
     for (int k = 0; k < 9; k++) fr[k] = o.fr[c][k];
 #if CY_REC
-    if (rec->kind > 0) {  // the record's contact `slot` over RF: the forward's bits, else the full replay
+    if (search && rec->kind > 0) {  // the record over RF: the forward's bits, else the full replay
       cyc_pair_x(t1, g1, p1, q1, s1, t2, g2, p2, q2, s2, o, rec, true);
-      c = -1;
-      for (int i = 0; i < o.n; i++) if (o.slot[i] == slot) c = i;
+      c = cyc_find(o.slot, o.n, slot);
       bool same = c >= 0 && __float_as_int(o.dist[c]) == __float_as_int(*dist);
       for (int k = 0; k < 3; k++) same = same && __float_as_int(o.pos[c][k]) == __float_as_int(pos[k]);
       for (int k = 0; k < 9; k++) same = same && __float_as_int(o.fr[c][k]) == __float_as_int(fr[k]);
@@ -976,79 +1042,15 @@ __device__ __noinline__ int cyc_adj(int t1, const float* p1, const float* q1, co
     for (int k = 0; k < 9; k++) rec->fr[k] = fr[k];
   }
   if (!cot) return 0;
-  const bool use = rec->kind > 0;
-  float nbar[3], R1[9], R2[9];
-  make_frame_vjp(fr, cot + 4, nbar);
-  quat2mat(q1, R1);
-  quat2mat(q2, R2);
-#if CY_NT > 1
-  // CY_NT directions per pass, one tangent each (DN: the values computed once, each tangent by D1's expressions;
-  // not D1's bits, NT_HEAD)
-  for (int j0 = 0; j0 < 12; j0 += CY_NT) {
-    DN P1[3], Q1[9], S1[3], P2[3], Q2[9], S2[3];
-    cyc_geom<DN>(t1, p1, R1, s1, P1, Q1, S1);
-    cyc_geom<DN>(t2, p2, R2, s2, P2, Q2, S2);
-    for (int k = 0; k < CY_NT; k++) {
-      const int j = j0 + k, g = j / 6, jj = j % 6;  // geom g, direction jj
-      const float* R = g == 0 ? R1 : R2;
-      float ea[3] = {0.f, 0.f, 0.f};
-      ea[jj % 3] = 1.f;
-      DN* P = g == 0 ? P1 : P2;
-      DN* Q = g == 0 ? Q1 : Q2;
-      if (jj < 3) DN_D(P[jj], k) = 1.f;
-      else
-        for (int cc = 0; cc < 3; cc++) {  // d col = e x col
-          float col[3] = {R[cc], R[3 + cc], R[6 + cc]}, dc[3];
-          cross(ea, col, dc);
-          for (int r = 0; r < 3; r++) DN_D(Q[3 * r + cc], k) = dc[r];
-        }
-    }
-    cycd::Sink d;
-    cycd::cy_pair(cyc_cgeom<cycd::CGeom, DN>(t1, g1, P1, Q1, S1), cyc_cgeom<cycd::CGeom, DN>(t2, g2, P2, Q2, S2), d,
-                  use ? rec : nullptr, use);
-    int cd = -1;
-    for (int i = 0; i < d.n; i++) if (d.slot[i] == slot) cd = i;
-    for (int k = 0; k < CY_NT; k++) {
-      if (cd < 0) { gb[j0 + k] = 0.f; continue; }  // (not reached: the replay's values are the forward's bits)
-      float gj = cot[0] * DN_D(d.dist[cd], k);
-      for (int t = 0; t < 3; t++) gj += cot[1 + t] * DN_D(d.pos[cd][t], k) + nbar[t] * DN_D(d.nrm[cd][t], k);
-      gb[j0 + k] = gj;
-    }
-  }
-#else
-  for (int j = 0; j < 12; j++) {
-    const int g = j / 6, jj = j % 6;  // geom g, direction jj
-    const float* R = g == 0 ? R1 : R2;
-    float ea[3] = {0.f, 0.f, 0.f};
-    ea[jj % 3] = 1.f;
-    D1 P1[3], Q1[9], S1[3], P2[3], Q2[9], S2[3];
-    cyc_geom<D1>(t1, p1, R1, s1, P1, Q1, S1);
-    cyc_geom<D1>(t2, p2, R2, s2, P2, Q2, S2);
-    D1* P = g == 0 ? P1 : P2;
-    D1* Q = g == 0 ? Q1 : Q2;
-    if (jj < 3) P[jj].d = 1.f;
-    else
-      for (int cc = 0; cc < 3; cc++) {  // d col = e x col
-        float col[3] = {R[cc], R[3 + cc], R[6 + cc]}, dc[3];
-        cross(ea, col, dc);
-        for (int r = 0; r < 3; r++) Q[3 * r + cc].d = dc[r];
-      }
-    cycd::Sink d;
-    cycd::cy_pair(cyc_cgeom<cycd::CGeom, D1>(t1, g1, P1, Q1, S1), cyc_cgeom<cycd::CGeom, D1>(t2, g2, P2, Q2, S2), d,
-                  use ? rec : nullptr, use);
-    int cd = -1;
-    for (int i = 0; i < d.n; i++) if (d.slot[i] == slot) cd = i;
-    if (cd < 0) { gb[j] = 0.f; continue; }  // (not reached: the replay's values are the forward's bits)
-    float gj = cot[0] * d.dist[cd].d;
-    for (int t = 0; t < 3; t++) gj += cot[1 + t] * d.pos[cd][t].d + nbar[t] * d.nrm[cd][t].d;
-    gb[j] = gj;
-  }
-#endif
+  float cr[7] = {cot[0], cot[1], cot[2], cot[3]};
+  make_frame_vjp(fr, cot + 4, cr + 4);
+  cyc_geom2(t1, g1, p1, q1, s1, t2, g2, p2, q2, s2, slot, cr, rec->kind > 0 ? rec : nullptr, gb + 6);
+  cyc_geom1(p1, p2, pos, fr, cr, gb);
   return 0;
 }
 """
 
-ADJ = """  if """ + COND + """ {  // convex pairs with a cylinder (g1_engine.cylccd): the forward's contact `slot`, VJP by D1
+ADJ = """  if """ + COND + """ {  // convex pairs with a cylinder (g1_engine.cylccd): the forward's contact `slot`, VJP by DN
     if (cyc_adj(t1, p1, q1, sz1, t2, p2, q2, sz2, slot, cot, gb, dist, pos, fr, crec) < 0) return -1;
     if (!(-0.5f < fr[1] && fr[1] < 0.5f)) br |= ADJ_BR_FRAME_Z;
     return br;
@@ -1057,32 +1059,29 @@ ADJ = """  if """ + COND + """ {  // convex pairs with a cylinder (g1_engine.cyl
 
 
 def device():
-    """RF and D1 or DN (CY_NT > 1: the adjoint's replay with CY_NT tangents per pass) instances (with the duals' and
-    RF's device code, once), and the forward's wrapper."""
+    """RF and DN (the adjoint's replay, CY_NT tangents per pass) instances (with the duals' and RF's device code, once),
+    and the forward's wrapper."""
     from nablaengine.dual import DUAL_DEVICE, RF_DEVICE, dn_device
     csink = ("#ifndef CSINK_DEFINED\n#define CSINK_DEFINED\n#define SINK_MAX 8\nstruct CSink {\n  int n, unsupported;\n"
              "  int slot[SINK_MAX];\n  float dist[SINK_MAX], pos[SINK_MAX][3], fr[SINK_MAX][9];\n};\n#endif")
     return (DUAL_DEVICE + "#ifndef DK_RF_DEVICE\n#define DK_RF_DEVICE\n" + RF_DEVICE + "#endif\n" + CYREC
-            + NT_HEAD.replace("@NT@", str(ccd_nt())) + "#if CY_NT > 1\n#define DN_K CY_NT\n" + dn_device() + "#endif\n"
-            + instantiate("cycr", "RF") + "#if CY_NT > 1\n" + instantiate("cycd", "DN") + "#else\n"
-            + instantiate("cycd", "D1") + "#endif\n" + GLOBAL.replace("@CSINK@", csink))
+            + NT_HEAD.replace("@NT@", str(ccd_nt())) + dn_device() + instantiate("cycr", "RF")
+            + instantiate("cycd", "DN") + GLOBAL.replace("@CSINK@", csink))
 
 
 def ccd_nt():
-    """$DK_CCD_NT (default 4): the CCD replay's tangents per pass (CY_NT, NT_HEAD)."""
+    """$DK_CCD_NT (default 1): the CCD replay's tangents per pass (CY_NT, NT_HEAD)."""
     import os
-    v = (os.environ.get("DK_CCD_NT") or "4").strip()
-    if v not in ("1", "2", "3", "4", "6", "12"):
-        raise ValueError(f"DK_CCD_NT={v!r}: one of 1, 2, 3, 4, 6, 12")
+    v = (os.environ.get("DK_CCD_NT") or "1").strip()
+    if v not in ("1", "2", "3", "6"):
+        raise ValueError(f"DK_CCD_NT={v!r}: one of 1, 2, 3, 6")
     return int(v)
 
 
 NT_HEAD = """#ifndef CY_NT
 #define CY_NT @NT@
 #endif
-#if 12 % CY_NT != 0
-#error "CY_NT: one of 1, 2, 3, 4, 6, 12"
-#endif
+#define DN_K CY_NT
 """
 
 

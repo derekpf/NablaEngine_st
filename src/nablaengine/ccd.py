@@ -107,7 +107,6 @@ __device__ __forceinline__ f3 rtmul(const float* R, f3 v) {
 #define EPA_NV (10 + 2 * EPA_ITERATIONS)  // polytope vertices (pairs: geom 1, geom 2)
 #define EPA_NF (6 + 5 * EPA_ITERATIONS)   // faces (MJ_MAX_EPAFACES = 5)
 #define EPA_NH 24                         // horizon edges (MJ_MAX_EPAHORIZON)
-#define FACE_DELETED 0x80000000u
 #define FACE_INVALID 0x40000000u
 
 // a geom as MuJoCo Warp's collision_core.Geom (the fields the convex code reads); margins are 0
@@ -368,8 +367,6 @@ struct Polytope {
   int status;
 };
 __device__ __forceinline__ void face_verts(unsigned f, int* v) { v[0] = f & 0x3FF; v[1] = (f >> 10) & 0x3FF; v[2] = (f >> 20) & 0x3FF; }
-__device__ __forceinline__ bool face_deleted(unsigned f) { return f & FACE_DELETED; }
-__device__ __forceinline__ bool face_invalid(unsigned f) { return f & (FACE_DELETED | FACE_INVALID); }
 
 __device__ float attach_face(Polytope& pt, int idx, int v1, int v2, int v3) {
   if (pt.nface == EPA_NF) return 0.f;
@@ -452,6 +449,12 @@ __device__ int add_edge(Polytope& pt, int e1, int e2) {
   pt.horizon[n] = edge;
   return n + 1;
 }
+__device__ __forceinline__ void face_edges(Polytope& pt, unsigned f) {  // the edges of a deleted face
+  int v[3];
+  face_verts(f, v);
+#pragma unroll
+  for (int k = 0; k < 3; k++) pt.nhorizon = add_edge(pt, v[k], v[k == 2 ? 0 : k + 1]);
+}
 
 __device__ void polytope2(Polytope& pt, GJKResult& r, CGeom& g1, CGeom& g2) {
   f3 diff = r.simplex[1] - r.simplex[0];
@@ -532,31 +535,33 @@ __device__ void polytope4(Polytope& pt, GJKResult& r) {
   pt.nvert = 4; pt.nface = 4; pt.status = 0;
 }
 
-// EPA (MuJoCo Warp's _epa): the closest face idx (-1: none) and the witness points
+// EPA (MuJoCo Warp's _epa): 0 with the closest face as pt's face 0, -1 for none. The faces keep the order they were made
+// in, which breaks ties, and the deleted ones are dropped: a pass over the others deletes those that see the new vertex
+// and finds the next closest
 __device__ int cv_epa(float tol, int iters, Polytope& pt, CGeom& g1, CGeom& g2, bool disc) {
-  float upper = CV_FLOAT_MAX, upper2 = CV_FLOAT_MAX;
-  int idx = -1, pidx = -1;
-  float epsilon = disc ? CV_MIN_EPATOL : tol;
-  int nvalid = pt.nface;
+  float upper = CV_FLOAT_MAX, upper2 = CV_FLOAT_MAX, lower2 = 0.f, next2 = CV_FLOAT_MAX;
+  const float epsilon = disc ? CV_MIN_EPATOL : tol;
+  unsigned face = 0u;  // the closest face: its vertices, the origin's projection on it (squared norm lower2)
+  f3 pr = mk3(0.f, 0.f, 0.f);
+  int next = -1, nvalid = pt.nface, made = pt.nface;
+  for (int i = 0; i < pt.nface; i++)
+    if (pt.face_norm2[i] < next2) { next = i; next2 = pt.face_norm2[i]; }
+  if (next < 0) return -1;
   iters = min(iters, 1000);
   for (int it = 0; it < iters; it++) {
-    pidx = idx;
-    idx = -1;
-    float lower2 = CV_FLOAT_MAX;
-    for (int i = 0; i < pt.nface; i++)
-      if (!face_invalid(pt.face[i]) && pt.face_norm2[i] < lower2) { idx = i; lower2 = pt.face_norm2[i]; }
-    if (lower2 > upper2 || idx < 0) { idx = pidx; break; }
+    if (next2 > upper2 || next < 0) break;
+    const int idx = next;
+    face = pt.face[idx]; pr = pt.face_pr[idx]; lower2 = next2;
     if (lower2 <= 0.f) break;
     float lower = sqrtf(lower2);
     int wi = pt.nvert;
     if (2 * wi + 1 >= EPA_NV) break;  // (MuJoCo Warp's buffer holds iters + 5 vertices: not reached)
-    f3 face_pr = pt.face_pr[idx];
     int i1, i2;
-    epa_support(pt, wi, g1, g2, face_pr / lower, &i1, &i2);
+    epa_support(pt, wi, g1, g2, pr / lower, &i1, &i2);
     f3 w = pt.vert[2 * wi] - pt.vert[2 * wi + 1];
     g1.index = i1; g2.index = i2;
     pt.nvert++;
-    float upper_k = dt3(face_pr, w) / lower;
+    float upper_k = dt3(pr, w) / lower;
     if (upper_k < upper) { upper = upper_k; upper2 = upper * upper; }
     if (upper - lower < epsilon) break;
     if (disc) {
@@ -565,38 +570,43 @@ __device__ int cv_epa(float tol, int iters, Polytope& pt, CGeom& g1, CGeom& g2, 
         if (pt.vidx[2 * i] == pt.vidx[2 * wi] && pt.vidx[2 * i + 1] == pt.vidx[2 * wi + 1]) { rep = true; break; }
       if (rep) break;
     }
-    nvalid--;
-    pt.face[idx] |= FACE_DELETED;
-    int fv[3];
-    face_verts(pt.face[idx], fv);
-    pt.nhorizon = add_edge(pt, fv[0], fv[1]);
-    pt.nhorizon = add_edge(pt, fv[1], fv[2]);
-    pt.nhorizon = add_edge(pt, fv[2], fv[0]);
-    if (pt.nhorizon == -1) { idx = -1; break; }
-    for (int i = 0; i < pt.nface; i++) {
-      if (face_deleted(pt.face[i])) continue;
-      if (dt3(pt.face_pr[i], w) - pt.face_norm2[i] > 1e-10f) {
-        if (!face_invalid(pt.face[i])) nvalid--;
-        pt.face[i] |= FACE_DELETED;
-        face_verts(pt.face[i], fv);
-        pt.nhorizon = add_edge(pt, fv[0], fv[1]);
-        pt.nhorizon = add_edge(pt, fv[1], fv[2]);
-        pt.nhorizon = add_edge(pt, fv[2], fv[0]);
-        if (pt.nhorizon == -1) { idx = -1; break; }
-      }
-    }
-    for (int i = 0; i < pt.nhorizon && idx != -1; i++) {
-      int e0 = pt.horizon[i] & 0x3FF, e1 = (pt.horizon[i] >> 10) & 0x3FF;
-      float d2 = attach_face(pt, pt.nface, wi, e0, e1);
-      if (d2 == 0.f) { idx = -1; break; }
-      pt.nface++;
-      if (d2 >= lower2 && d2 <= upper2) nvalid++;
-      else pt.face[pt.nface - 1] |= FACE_INVALID;
-    }
-    if (nvalid == 0 || idx == -1) break;
     pt.nhorizon = 0;
+    face_edges(pt, face);
+    nvalid--;
+    next = -1; next2 = CV_FLOAT_MAX;
+    int n = 0;
+    for (int i = 0; i < pt.nface && pt.nhorizon >= 0; i++) {
+      if (i == idx) continue;
+      const unsigned f = pt.face[i];
+      const f3 q = pt.face_pr[i];
+      const float q2 = pt.face_norm2[i];
+      if (dt3(q, w) - q2 > 1e-10f) {
+        if (!(f & FACE_INVALID)) nvalid--;
+        face_edges(pt, f);
+        continue;
+      }
+      if (n != i) { pt.face[n] = f; pt.face_pr[n] = q; pt.face_norm2[n] = q2; }
+      if (!(f & FACE_INVALID) && q2 < next2) { next = n; next2 = q2; }
+      n++;
+    }
+    if (pt.nhorizon < 0) return -1;
+    pt.nface = n;
+    for (int i = 0; i < pt.nhorizon; i++) {
+      int e0 = pt.horizon[i] & 0x3FF, e1 = (pt.horizon[i] >> 10) & 0x3FF;
+      float d2 = made == EPA_NF ? 0.f : attach_face(pt, pt.nface, wi, e0, e1);  // (EPA_NF: MuJoCo Warp's faces made)
+      if (d2 == 0.f) return -1;
+      if (d2 >= lower2 && d2 <= upper2) {
+        nvalid++;
+        if (d2 < next2) { next = pt.nface; next2 = d2; }
+      } else {
+        pt.face[pt.nface] |= FACE_INVALID;
+      }
+      pt.nface++; made++;
+    }
+    if (nvalid == 0) break;
   }
-  return idx;
+  pt.face[0] = face; pt.face_pr[0] = pr; pt.face_norm2[0] = lower2;
+  return 0;
 }
 // the witness points of face idx (MuJoCo Warp's _epa_witness without the height field case); returns the distance
 __device__ float epa_witness(const Polytope& pt, int idx, f3* x1, f3* x2) {

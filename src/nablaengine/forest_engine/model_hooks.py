@@ -764,7 +764,7 @@ __device__ __noinline__ void convex_pair_mj(int g1i, int t1, const float* p1, co
 """
 
 ADJ_CCD = """  if ((t2 == 4 && t1 != 0) || (BOX_BOX_CCD && t1 == 3 && t2 == 3)) {  // native CCD pairs (model_hooks.convex_mj_hooks:
-    // g1_engine.cylccd): the forward's contact `slot` replayed, its VJP by D1 along the 12 pose directions
+    // g1_engine.cylccd): the forward's contact `slot` replayed, its VJP by DN along geom 2's 6 pose directions
     if (cyc_adj(CYT(t1), p1, q1, sz1, CYT(t2), p2, q2, sz2, slot, cot, gb, dist, pos, fr, crec) < 0) return -1;
     if (!(-0.5f < fr[1] && fr[1] < 0.5f)) br |= ADJ_BR_FRAME_Z;
     return br;
@@ -780,7 +780,7 @@ def _ccd_float():
 def convex_mj_hooks(m, part):
     """The forest engine's native CCD pairs (ccd_pairs: a mesh with a sphere, capsule, box or mesh; box-box unless
     NATIVECCD is disabled) through the G1 engine's port of MuJoCo Warp 3.17's convex collision (g1_engine.cylccd: gjk
-    phase, EPA, multicontact; the forward over RF, the adjoint's replay over D1, exact tangents), in place of
+    phase, EPA, multicontact; the forward over RF, the adjoint's replay over DN, exact tangents), in place of
     forest_engine.convex (CV_PAIR) and step.py's native-CCD box_box: the device code ahead of box_pair, CV_PAIR,
     box_pair's box-box, and (part "engine") the contact adjoint's branch ADJ_CCD with cyc_adj."""
     import re
@@ -797,7 +797,7 @@ def convex_mj_hooks(m, part):
         dev = ellipsoid.support_text(dev)
     dev = re.sub(r"#ifndef CSINK_DEFINED\n.*?#endif\n", "", dev, count=1, flags=re.S)
     old = "  if (!((f1 && f2) || (g1.type == 2 && f2) || (f1 && g2.type == 2))) midx = -1;  // (_supports_multiccd)"
-    if dev.count(old) != 3:
+    if dev.count(old) != 2:
         raise RuntimeError("convex_mj_hooks: no _supports_multiccd test in cylccd's text")
     dev = dev.replace(old, "  if (!((g1.type == 3 && g2.type == 3) || (CY_MULTICCD && ((f1 && f2) || (g1.type == 2 && f2) || "
                            "(f1 && g2.type == 2))))) midx = -1;\n  // (_supports_multiccd; model_hooks.convex_mj_hooks: "
@@ -858,7 +858,7 @@ def sbb_boxbox(m):
     """A G1-class model (engines.is_g1_class: one free tree, e.g. the Booster T1's foot-foot pair) collides its box-box
     pairs under native CCD with the tree engine's code, nablaengine.ccd's ccd_box_box, and differentiates them with its
     exact VJP ccd_box_box_vjp (ADJ_SBB), as g1_engine.model_hooks does, in place of g1_engine.cylccd's CCD and the
-    replay of all of it over D1 along 12 pose directions per contact (cyc_adj): that replay took a world with a
+    replay of all of it over duals along the pose directions of each contact (cyc_adj): that replay took a world with a
     Booster T1 foot-foot contact 10x the adjoint time of the others (V100: 38.3 against 3.8 ms for 4096 such worlds),
     and the slowest worlds set the kernel's time. Multi-tree models (objects) keep cyc_adj (exact tangents also for the EPA
     features ccd_box_box_vjp takes as points of their boxes), as do box-box pairs with a margin (ccd_box_box has none)."""

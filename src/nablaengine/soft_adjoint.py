@@ -206,12 +206,14 @@ def library_sources(m, *, params=None, terrain=None, max_contacts=None, max_rows
         e = dist_query.engine_text(wide, [], None, who="nablaengine.soft_adjoint", **kw)
         cull = (max_geom_pairs, max_contact_points)
         table = pre.capacity(m, *cull)[1]
-        words = soft_adjoint.table_words(table)
+        engine = pre.core_faces(pre.run_time_width(e["engine"]))
+        faces = int(re.search(r"#define MAXCON (\d+)", engine).group(1)) if "s_face" in engine and pre.has_faces(m) else 0
+        words = soft_adjoint.table_words(table, faces)
         units[PRE_UNIT] = (PRECONTACT.replace("@LOAD_CONSTS@", e["load"])
-                           .replace("@ENGINE@", pre.run_time_width(e["engine"]) + pre.kernel(wide, *cull)))
+                           .replace("@ENGINE@", engine + pre.kernel(wide, *cull, faces=faces)))
         consts.append(e["consts"])
         defines[PRE_UNIT] = cuda.forest_hold_defines(arch, units[PRE_UNIT], [])
-        units[adj] = soft_adjoint.apply(base[adj], table)
+        units[adj] = soft_adjoint.apply(base[adj], table, faces)
     else:
         units[adj] = soft_adjoint.apply(base[adj], 0)
     shape = lambda pattern: re.search(pattern, ffi).group(1)

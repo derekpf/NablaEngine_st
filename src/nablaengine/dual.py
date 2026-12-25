@@ -147,7 +147,7 @@ __device__ __forceinline__ RF t_fmax(float a, RF b) { return t_fmax(b, a); }
 
 
 
-def dn_device(ks=(1, 2, 3, 4, 6, 12)):
+def dn_device(ks=(1, 2, 3, 6)):
     """DN: a float value with DN_K directional derivatives (DN_K, a compile-time constant set by the includer, one of
     ks), the tangents scalar members d0, d1, ... (explicit per-tangent statements, no loops or arrays), each by D1's
     expression, the value explicitly rounded once: a routine generated over DN computes in one pass the values and the

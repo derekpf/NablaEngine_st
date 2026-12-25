@@ -33,11 +33,13 @@ from nablaengine.forest_engine import adjoint, grad_clip, surrogate
 ROW_WORDS = 12  # a precontact contact's words: pair, impedance position, point, normal, first tangent, unused
 PARAMS = 9  # a world's parameters: the four softnesses (Softening's order), then the precontact solimp
 HEAD_WORDS = 4  # a record's words before them: the count, unused
+FACE_WORDS = 2  # a tape contact's words after them: its pair's final EPA face (forest_engine.precontact.core_faces)
 
 
-def table_words(maxcon):
-    """The words of one tape record's precontact table with room for maxcon contacts."""
-    return HEAD_WORDS + ROW_WORDS * maxcon
+def table_words(maxcon, faces=0):
+    """The words of one tape record's precontact table with room for maxcon contacts and the EPA faces of `faces` contacts
+    of the record."""
+    return HEAD_WORDS + ROW_WORDS * maxcon + FACE_WORDS * faces
 
 
 STRUCT = r"""
@@ -367,6 +369,19 @@ SOLVE = (surrogate.SOLVE,
          "  SOFT_CHOL(s.L, s.L, s.lam, lane, s.scb);\n}\n")
 
 REPLAY = r"""
+#if SOFT_FACES
+// the final EPA face that k_precontact found for a contact of the tape (t: its words), as cy_pair's record
+__device__ __forceinline__ void soft_face(const float* t, CyRec& rec) {
+  const unsigned f1 = __float_as_uint(t[0]), f2 = __float_as_uint(t[1]);
+  if (!f1) return;
+  rec.kind = 1;
+  rec.n = 0;
+  for (int k = 0; k < 3; k++) {
+    rec.v1[k] = f1 >> 10 * k & 1023u; rec.v2[k] = f2 >> 10 * k & 1023u; rec.fv[k] = k;
+    rec.c[k] = 0.f;  // (the origin: on the inner side of the face, as the polytope's centre)
+  }
+}
+#endif
 // the replay of a contact of the tape on its lane, for adj_soft_hessian and adj_contacts: a mesh pair's is a search
 struct SoftReplay { int br; float d, p[3], fr[9], nu; @REC@ };
 #define SOFT_BATCHES ((MAXCON + 31) / 32)
@@ -734,12 +749,14 @@ def _function(src, head):
     return src[i:src.index("\n}\n", i) + 3]
 
 
-def _share_replay(contact_one):
+def _share_replay(contact_one, faces):
     """(adj_contact_one with the replay it is given, soft_replay's lines of the same replay, whether it has a CyRec)."""
     call = _find(r"^  const int br = (adj_pair_geom[^\n]*;)\n", contact_one, "adj_contact_one's replay")
     margin = re.findall(r"^  d = RSUB\(d, PMARGIN\(pair\)\);[^\n]*\n", contact_one, flags=re.M)
     rec = "&crec" in call
     fill = ["o.rec.kind = -1;"] if rec else []
+    if faces:
+        fill.append("if (s.pre) soft_face(s.pre + SOFT_FACES + SOFT_FACE_WORDS * c, o.rec);")
     fill.append("o.br = " + call.replace("&d, p, fr, &nu", "&o.d, o.p, o.fr, &o.nu").replace("&crec", "&o.rec"))
     if margin:
         fill.append("o.d = RSUB(o.d, PMARGIN(pair));")
@@ -765,9 +782,9 @@ def check(m):
         raise ValueError("soft_adjoint: not with tendon limits or tendon friction loss")
 
 
-def apply(unit, maxcon):
+def apply(unit, maxcon, faces=0):
     """An adjoint variant's unit (jax_ffi.library_sources) with the softened rows; its <unit>_adjoint then also takes the
-    worlds' PARAMS parameters each, contact_stop_grad, the precontact tables of the tape's records (table_words(maxcon)
+    worlds' PARAMS parameters each, contact_stop_grad, the precontact tables of the tape's records (table_words(maxcon, faces)
     words each; null: none), the one substep to run (-1: all), grad_clip's store (null: no clip) and the parameters'
     cotangents to write (null: not asked for)."""
     row0 = adjoint.contact_row_line(unit)
@@ -779,11 +796,12 @@ def apply(unit, maxcon):
     call = _find(r"adj_contact_one\(s, c, [^()\n]*\)", contacts, "adj_contacts' call of adj_contact_one")
     used = _find(r"^      if \(zone(?: && dr != ADJ_NO_REPLAY)?\) cb = ", contacts, "adj_contacts' use of a contact")
     one = _function(unit, "float adj_contact_one(Adj& s, int c, int pair")
-    new_one, replay, rec = _share_replay(one)
+    new_one, replay, rec = _share_replay(one, faces)
     substep = _function(unit, "void adj_substep(Adj& s, const float* rec")
     floss = FLOSS[0] in unit
     words = (f"#define SOFT_MAXPRE {maxcon}\n#define SOFT_HEAD_WORDS {HEAD_WORDS}\n#define SOFT_ROW_WORDS {ROW_WORDS}\n"
-             f"#define SOFT_TABLE_WORDS {table_words(maxcon)}\n")
+             f"#define SOFT_TABLE_WORDS {table_words(maxcon, faces)}\n#define SOFT_FACE_WORDS {FACE_WORDS}\n"
+             f"#define SOFT_FACES {table_words(maxcon) if faces else 0}  // the EPA faces' offset (0: none)\n")
     shared = (REPLAY.replace("@REC@", "CyRec rec;" if rec else "").replace("@POSES@", poses.rstrip("\n"))
               .replace("@USE@", use).replace("@REPLAY@", replay))
     hessian = (HESSIAN.replace("@FLOSS@", FLOSS_HESSIAN if floss else "").replace("@LIMIT_ROW@", limit_row)

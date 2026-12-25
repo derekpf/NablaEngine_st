@@ -173,7 +173,7 @@ def sec_switch():
         engines.prefer_forest(ap_m)
         nt_old = os.environ.get("DK_CCD_NT")
         try:
-            for nt in ("1", "4", "12"):
+            for nt in ("1", "2", "6"):
                 os.environ["DK_CCD_NT"] = nt
                 u = jax_ffi.library_sources(ap_m, meta["foot_pairs"], com_body=meta["com_body"])[0]["dk_kv0_n0.cu"]
                 res[f"f13_ccd_nt_{nt}"] = re.findall(r"#define CY_NT (\d+)", u)
@@ -248,7 +248,7 @@ def sec_switch():
           and res["f6_env_forest_com_body"] == "torso_link" and res["f6_fixtures_com_body"] == "torso_link"
           and res["f6_default_engine"] == "forest" and res["f6_default_com_body"] == "torso_link"
           and res["f6_prefer_forest_com_body"] is None and res["f6_forest_torso_id"]
-          and all(res[f"f13_ccd_nt_{nt}"] == [nt] for nt in ("1", "4", "12"))
+          and all(res[f"f13_ccd_nt_{nt}"] == [nt] for nt in ("1", "2", "6"))
           and res["f4_musw_reads"] > 0 and res["f4_without_field"] == 0 and res["f4_sum"]
           and res["f14_pass"] > 0 and res["f14_split_words"] and res["f14_without_field"] == 0
           and res["f14_tree_refuses"]

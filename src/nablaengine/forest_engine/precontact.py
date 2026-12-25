@@ -9,6 +9,10 @@ separated.
 MJX only collides the max_geom_pairs pairs of a group (geom types, meshes, condim; not planes) with the closest bounding
 spheres, and gives rows only to the max_contact_points closest contacts of a condim, the touching ones included. The same
 culling (None: none) selects the contacts here.
+
+A box or mesh pair that already touches is searched without the width (core_faces), which finds the final EPA face of the
+forward. The table also holds that face for the record's contacts, the culled ones included, so that the adjoint does not
+search for it again.
 """
 import re
 
@@ -34,15 +38,21 @@ struct PreS {
   float Q[NB][4], X[NB][3], W[NB][3], V[NB][3], AL[NB][3], A[NB][3];
   float fixq[NFIX > 0 ? NFIX : 1][4], fixx[NFIX > 0 ? NFIX : 1][3];
   float gx[NGEOMC][3], gq[NGEOMC][4], fric;
-  int cand[PRE_NCAND];
+  int cand[PRE_NCAND + PRE_CULLED];
   int ncon, unsupported, min_nu_bits;
   int key[PRE_MAXCON];  // pair << 5 | slot
   float pos[PRE_MAXCON], row[PRE_MAXCON][9];  // the impedance position; the point, the normal, the first tangent
   unsigned char kept[PRE_MAXCON];
 };
+#if PRE_CULLED
+__shared__ bool s_face_only[32];  // the lane's pair is a culled one, searched for its face
+#endif
 // collide_pair's sink. A box's corners above its centre are no contacts of it with a plane (MuJoCo's plane-box)
 __device__ __forceinline__ bool add_contact(PreS& s, int pair, int slot, float dist, const float* p, const float* fr) {
   const int g1 = PG1(pair), g2 = PG2(pair);
+#if PRE_CULLED
+  if (s_face_only[threadIdx.x]) return true;
+#endif
   if (c_gtype[g1] == 0 && c_gtype[g2] == 3) {
     const float d[3] = {s.gx[g2][0] - s.gx[g1][0], s.gx[g2][1] - s.gx[g1][1], s.gx[g2][2] - s.gx[g1][2]};
     if (dist > dot3(d, fr)) return true;
@@ -88,6 +98,27 @@ __device__ int pre_candidates(PreS& s, int lane) {
   return n;
 }
 
+#if PRE_CULLED
+// the box and mesh pairs of the record's contacts (con: sorted by pair) that are not among the n candidates, after them;
+// returns the count with them
+__device__ int pre_culled(PreS& s, const float* con, int n, int lane) {
+  for (int c0 = 0; c0 < PRE_CULLED; c0 += 32) {
+    const int c = c0 + lane;
+    const unsigned e = c < PRE_CULLED ? __float_as_uint(con[c]) : TAPE_CON_NONE;
+    const int pair = e & 0xFFFFu;
+    bool add = e != TAPE_CON_NONE;
+    if (UNIFORM(!add)) break;
+    if (add) add = c_gtype[PG1(pair)] >= 3 && !(c && (__float_as_uint(con[c - 1]) & 0xFFFFu) == (unsigned)pair);
+    for (int i = 0; add && i < n; i++) add = s.cand[i] != pair;
+    const unsigned b = __ballot_sync(0xffffffffu, add);
+    if (add) s.cand[n + __popc(b & ((1u << lane) - 1u))] = pair;
+    n += __popc(b);
+    __syncwarp();
+  }
+  return n;
+}
+#endif
+
 // the table t of the contacts found: the separated ones of the PRE_POINTS closest of each condim, by (pair, slot),
 // which does not depend on the order the lanes found them in
 __device__ __forceinline__ void pre_table(PreS& s, float width, float* t, int lane) {
@@ -120,13 +151,15 @@ __global__ void __launch_bounds__(32) k_precontact(int nw, int nsub, const float
                                                    const float* soft, float* table) {
   __shared__ __align__(16) PreS sh[PRE_PACK];
   const int lane = threadIdx.x, r0 = blockIdx.x * PRE_PACK, nr = min(PRE_PACK, nw * nsub - r0);
+  const auto table_of = [&](int q) { return table + (size_t)(r0 + q) * PRE_TABLE_WORDS; };
   float width[PRE_PACK];
-  int first = 0, total = 0;  // the candidates of the first record, of all
+  int first = 0, total = 0, rows[PRE_PACK];  // the candidates of the first record, of all; those with rows
 #pragma unroll 1
   for (int q = 0; q < nr; q++) {
     PreS& s = sh[q];
     const int r = r0 + q, w = r / nsub;
     if (lane == 0) { s.ncon = s.unsupported = 0; s.min_nu_bits = 0x7f800000; s.fric = 1.f; }
+    for (int i = lane; i < PRE_FACE_WORDS * PRE_FACE_CONTACTS; i += 32) table_of(q)[PRE_FACES + i] = 0.f;
     s_width[lane] = width[q] = fmaxf(soft[(size_t)w * PRE_PARAMS + PRE_WIDTH], 0.f);
     dst_fk(s, tape + (size_t)r * REC_WORDS + OFF_QPOS, com, w, lane);
     for (int g = lane; g < NGEOMC; g += 32) {  // geom_poses (step.py)
@@ -137,18 +170,41 @@ __global__ void __launch_bounds__(32) k_precontact(int nw, int nsub, const float
       geom_pose(g, s.Q[b], s.X[b], s.gx[g], s.gq[g]);
     }
     __syncwarp();
-    total += pre_candidates(s, lane);
+    int n = rows[q] = pre_candidates(s, lane);
+#if PRE_CULLED
+    __syncwarp();
+    n = pre_culled(s, tape + (size_t)r * REC_WORDS + OFF_CON, n, lane);
+#endif
+    total += n;
     if (q == 0) first = total;
     __syncwarp();
   }
   for (int i = lane; i < total; i += 32) {
-    const int q = PRE_PACK > 1 && i >= first, pair = sh[q].cand[q ? i - first : i];
+    const int q = PRE_PACK > 1 && i >= first, at = q ? i - first : i, pair = sh[q].cand[at];
     if (PRE_PACK > 1) s_width[lane] = width[q];
-    if (!PFROZEN(pair)) collide_pair(sh[q], pair);
+    if (PFROZEN(pair)) continue;
+#if PRE_CULLED
+    s_face_only[lane] = at >= rows[q];
+#endif
+#if PRE_FACE_CONTACTS
+    s_face[lane][0] = 0u;
+    collide_pair(sh[q], pair);
+    if (!s_face[lane][0]) continue;
+    const float* con = tape + (size_t)(r0 + q) * REC_WORDS + OFF_CON;
+    for (int c = 0; c < PRE_FACE_CONTACTS; c++) {  // (the pair's contacts in the record)
+      const unsigned e = __float_as_uint(con[c]);
+      if (e == TAPE_CON_NONE) break;
+      if ((e & 0xFFFFu) != (unsigned)pair) continue;
+      float* t = table_of(q) + PRE_FACES + PRE_FACE_WORDS * c;
+      for (int k = 0; k < PRE_FACE_WORDS; k++) t[k] = __uint_as_float(s_face[lane][k]);
+    }
+#else
+    collide_pair(sh[q], pair);
+#endif
   }
   __syncwarp();
 #pragma unroll 1
-  for (int q = 0; q < nr; q++) pre_table(sh[q], width[q], table + (size_t)(r0 + q) * PRE_TABLE_WORDS, lane);
+  for (int q = 0; q < nr; q++) pre_table(sh[q], width[q], table_of(q), lane);
 }
 """
 
@@ -179,6 +235,55 @@ def run_time_width(src):
         raise RuntimeError("forest_engine.precontact: the convex pairs' margins")
     src = src.replace(convex, "return c_cvmk[lo] == key ? c_cvmv[lo] + PRE_LANE_WIDTH : 0.f;")
     return re.sub(r"^#define CVM_PMESH_MAX (\S+)$", r"#define CVM_PMESH_MAX (\1 + PRE_LANE_WIDTH)", src, flags=re.M)
+
+
+# (g1_engine.cylccd's text with forest_engine.margin_convex's edits, every instance)
+_CORE = (
+    ("GJKResult& r,\n                             f3* gn, CyRec* rec, bool use) {\n",
+     "GJKResult& r,\n                             f3* gn, CyRec* rec, bool use, Polytope& pt, int* core) {\n"),
+    ("    g1.size = s1; g2.size = s2; g1.margin = om1; g2.margin = om2;\n  }\n",
+     "    if (is_discrete(g1.type, g2.type) && r.dim > 1 && !r.separated) *core = cy_epa_phase(tol, r, g1, g2, pt);\n"
+     "    g1.size = s1; g2.size = s2; g1.margin = om1; g2.margin = om2;\n    if (*core > -1) return true;\n  }\n"),
+    ("  const bool needs_epa = face_rec || cy_gjk_phase(tol, CY_GJK_ITERATIONS, g1, g2, &dist, &x1, &x2, r, &gn, rec, "
+     "use);\n",
+     "  int core = -1;  // (forest_engine.precontact: a touching pair's face without the margin)\n"
+     "  const bool needs_epa = face_rec || cy_gjk_phase(tol, CY_GJK_ITERATIONS, g1, g2, &dist, &x1, &x2, r, &gn, rec, use,\n"
+     "                                                  pt, &core);\n"),
+    ("    midx = face_rec ? ", "    midx = core > -1 ? core : face_rec ? "),
+    ("      else dist = epa_witness(pt, midx, &x1, &x2);\n",
+     "      else dist = epa_witness(pt, midx, &x1, &x2);\n"
+     "      if (core > -1) {  // (the margin moves the closest points along their normal)\n"
+     "        const f3 h = 0.5f * g1.margin * nz3(x1 - x2);\n"
+     "        x1 = x1 + h; x2 = x2 - h; dist = dist - g1.margin;\n"
+     "        int fv[3];\n        unsigned f1 = 1u << 30, f2 = 0u;\n        bool fits = true;\n"
+     "        face_verts(pt.face[core], fv);\n"
+     "        for (int k = 0; k < 3; k++) {\n"
+     "          const int a = pt.vidx[2 * fv[k]], b = pt.vidx[2 * fv[k] + 1];\n"
+     "          fits = fits && a < 1024 && b < 1024;\n"
+     "          f1 |= (unsigned)a << 10 * k; f2 |= (unsigned)b << 10 * k;\n        }\n"
+     "        s_face[threadIdx.x][0] = fits ? f1 : 0u; s_face[threadIdx.x][1] = f2;\n      }\n"))
+
+
+def core_faces(src):
+    """The engine text (run_time_width) whose touching box and mesh pairs run GJK and EPA without the margin, then moved
+    out by it: rounding the shapes keeps the closest points' normal, and the search over their vertices ends sooner than
+    the one over the rounded ones. Each lane leaves its last pair's face in s_face (word 0 0: none): the features of its
+    three vertex pairs, 10 bits each, geom 1's with bit 30, then geom 2's."""
+    n = src.count(" int cy_epa_phase(")
+    if not n:
+        return src
+    for a, b in _CORE:
+        if src.count(a) != n:
+            raise RuntimeError(f"forest_engine.precontact: anchor found {src.count(a)} times (expected {n}): {a[:90]!r}")
+        src = src.replace(a, b)
+    width = "#define PRE_LANE_WIDTH "
+    return src.replace(width, "__shared__ unsigned s_face[32][2];  // (forest_engine.precontact.core_faces)\n" + width, 1)
+
+
+def has_faces(m):
+    """Whether the table holds EPA faces for the adjoint: m has box or mesh pairs without margins of their own."""
+    pairs = [p for p in range(m.npair) if set(margin.pair_types(m, p)) <= {int(G.mjGEOM_BOX), int(G.mjGEOM_MESH)}]
+    return bool(pairs) and not any(float(m.pair_margin[p]) for p in pairs)
 
 
 def groups(m, max_geom_pairs=None):
@@ -214,8 +319,9 @@ def check(m, terrain=None):
     margin.check(m, noslip=int(m.opt.noslip_iterations) > 0)
 
 
-def kernel(m, max_geom_pairs=None, max_contact_points=None):
-    """k_precontact and what it needs, to follow the engine text (run_time_width) of the widened model m."""
+def kernel(m, max_geom_pairs=None, max_contact_points=None, faces=0):
+    """k_precontact and what it needs, to follow the engine text (run_time_width) of the widened model m; faces: the
+    record's contacts whose EPA faces the table holds (0: none)."""
     found, table = capacity(m, max_geom_pairs, max_contact_points)
     if table > MAX_TABLE:
         raise ValueError(f"precontact rows: up to {table} separated contacts, more than {MAX_TABLE}: cull them with "
@@ -226,7 +332,9 @@ def kernel(m, max_geom_pairs=None, max_contact_points=None):
         "PRE_NALL": len(keep), "PRE_NGROUP": len(culled), "PRE_KEEP": max_geom_pairs or 0,
         "PRE_GROUP_MAX": max(map(len, culled), default=0), "PRE_NCAND": len(keep) + len(culled) * (max_geom_pairs or 0),
         "PRE_MAXCON": found, "PRE_POINTS": found if max_contact_points is None else max_contact_points,
-        "PRE_TABLE_WORDS": soft_adjoint.table_words(table), "PRE_HEAD_WORDS": soft_adjoint.HEAD_WORDS,
+        "PRE_TABLE_WORDS": soft_adjoint.table_words(table, faces), "PRE_FACES": soft_adjoint.table_words(table),
+        "PRE_FACE_CONTACTS": faces, "PRE_CULLED": faces if culled else 0,
+        "PRE_FACE_WORDS": soft_adjoint.FACE_WORDS, "PRE_HEAD_WORDS": soft_adjoint.HEAD_WORDS,
         "PRE_ROW_WORDS": soft_adjoint.ROW_WORDS, "PRE_PARAMS": soft_adjoint.PARAMS, "PRE_WIDTH": 6}
     defines["PRE_PACK"] = 2 if 2 * defines["PRE_NCAND"] <= 32 else 1
     text = "".join(f"#define {k} {v}\n" for k, v in defines.items())
