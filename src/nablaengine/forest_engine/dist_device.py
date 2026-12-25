@@ -581,9 +581,10 @@ __device__ void dst_fk(S& s, const float* qpos, const float* com, int w, int lan
     for (int k = 0; k < 3; k++) { s.X[0][k] = s.W[0][k] = s.V[0][k] = s.AL[0][k] = 0.f; s.A[0][k] = -c_grav[k]; }
   }
   __syncwarp();
-  const int b = lane, dpt = b < NB ? c_depth[b] : -1, p = b < NB ? c_parent[b] : 0;
   for (int L = 1; L <= MAXD; L++) {  // as adjoint.py adj_poses (zero velocity and acceleration)
-    if (dpt == L) {
+    for (int b = lane; b < NB; b += 32) {
+      if (c_depth[b] != L) continue;
+      const int p = c_parent[b];
       const float *Qp = s.Q[p], *Xp = s.X[p];
 #if NFIX
       if (c_fixb[b] >= 0) { Qp = s.fixq[c_fixb[b]]; Xp = s.fixx[c_fixb[b]]; }

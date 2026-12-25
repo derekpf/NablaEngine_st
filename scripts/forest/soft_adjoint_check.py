@@ -11,8 +11,9 @@ contact points and frames (clip_exact; also on BOXES, contacts between bodies an
 from MuJoCo C's step with the geom moved on its body.
 Prints each option set's relative gradient error per world (qpos in tangent coordinates, qvel, ctrl), how far the options
 move the gradient, and the largest relative error over the worlds of the gradient by a softness or a value of the
-precontact solimp; exit status 1 if a median exceeds 1e-3 or the worst world or parameter 1e-2, or if the clipped gradient of
-several substeps is not that of the substeps one by one.
+precontact solimp; exit status 1 if a median exceeds 1e-3 or the worst world or parameter 1e-2, if the clipped gradient of
+several substeps is not that of the substeps one by one, or if SPARE bodies ahead of the scene's (more than 32 in all:
+several to a lane) change it.
 
   python scripts/forest/soft_adjoint_check.py [--worlds 16]
 """
@@ -55,6 +56,9 @@ SCENE = """
   <actuator><motor joint="shoulder"/><motor joint="elbow"/></actuator>
 </mujoco>
 """
+SPARE = 30  # hinged bodies that touch nothing
+MANY = SCENE.replace("<body", "".join(
+    f'<body pos="{i} 5 1"><joint/><geom type="sphere" size="0.05" mass="0.1"/></body>' for i in range(SPARE)) + "<body", 1)
 BOXES = """
 <mujoco>
   <option timestep="0.004" iterations="100" tolerance="1e-14"/>
@@ -422,6 +426,18 @@ def main():
     err = max(float(abs(a - b).max() / abs(b).max()) for a, b in zip((*whole[:3], whole[4]), (*parts, gu, gs)))
     failed |= err > 1e-5
     print(f"{S} substeps    difference from one by one {err:.1e}")
+    m = mujoco.MjModel.from_xml_string(MANY)
+    engines.prefer_forest(m)
+    jax_ffi.init(model=m, foot_pairs=[])
+    ahead = lambda x: f(np.pad(x, ((0, 0), (SPARE, 0))))
+    com = jnp.zeros((n, jax_ffi._com_words()), jnp.float32)
+    tape = jax_ffi.forward(ahead(q), ahead(v), ahead(0 * v), f(u), one, com, iterations=50, substeps=S, tape=True)[4]
+    g = soft_adjoint.SoftAdjoint(m, precontact=True).backward(tape, one, com, ahead(gq), ahead(gv), soft, substeps=S,
+                                                              contact_grad_clip_wrt_med=k)
+    g = (g[0][:, SPARE:], g[1][:, SPARE:], g[2], g[4])
+    err = max(float(abs(a - b).max() / abs(b).max()) for a, b in zip(g, (*whole[:3], whole[4])))
+    failed |= err > 1e-3
+    print(f"{m.nbody} bodies     difference from {m.nbody - SPARE} {err:.1e}")
     m = mujoco.MjModel.from_xml_string(BOXES)
     engines.prefer_forest(m)
     q, v, u = box_states(m, n)
