@@ -192,7 +192,7 @@ band is 0 are hard and give the softness no gradient, so train it from a positiv
 |---|---|---|
 | `soft_grad` | True | return `g_soft`; False (then None) saves its time |
 | `contact_stop_grad` | False | hold contact points and frames constant (the distance keeps its gradient) |
-| `contact_grad_clip_wrt_med` | 0.0 | MuJoCo Warp's clip: in each substep, a geom's pose cotangent from its contacts is scaled down to at most this times the median norm over the geoms of all worlds of the call; 0 is no clip |
+| `collision_grad_clip_wrt_med` | 0.0 | MuJoCo Warp's clip: in each substep, a geom's pose cotangent from its contacts is scaled down to at most this times the median norm over the geoms of all worlds of the call; 0 is no clip |
 
 `max_geom_pairs` and `max_contact_points` cull the contacts that take precontact rows as MJX does; these contacts' points
 and frames are always constant. Limits: pyramidal cones; up to 64 dofs and bodies; not with foot pairs, actuator models,

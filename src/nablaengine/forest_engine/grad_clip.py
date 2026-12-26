@@ -1,6 +1,7 @@
-"""The contact gradient clip of the forest engine's softened adjoint (forest_engine.soft_adjoint), MuJoCo Warp's
-contact_grad_clip_wrt_med (mjwarp_st _src/collision_adjoint.py): each geom's pose cotangent from its contacts' geometry
-(distances, points, frames) is scaled down to at most k times the median norm of a substep's.
+"""The collision gradient clip of the forest engine's softened adjoint (forest_engine.soft_adjoint), as in the MuJoCo Warp
+fork's collision reverse (mjwarp_st _src/collision_adjoint.py). collision_grad_clip_wrt_med: each geom's pose cotangent
+from collision detection (its contacts' distances, points and frames) is scaled down to at most k times the median norm
+of a substep's; the contact solver's own derivatives are not clipped.
 
 The norm is that of the position's and the orientation quaternion's cotangents, |f|^2 + 4 |tau|^2 of a wrench (f, tau)
 about the geom's centre: the quaternion's part tangent to the unit sphere (Warp's also has the normal part, which depends

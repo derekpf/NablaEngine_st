@@ -8,7 +8,7 @@ friction loss a little before and after they switch:
   limit_softness and frictionloss_softness; 0: hard);
 - precontact rows act on contacts still separated by less than the precontact solimp's width (opt.precontact_solimp);
 - contact_stop_grad holds the contact points and frames constant (opt.contact_stop_grad);
-- contact_grad_clip_wrt_med limits each geom's pose cotangent from its contacts (forest_engine.grad_clip).
+- collision_grad_clip_wrt_med limits each geom's pose cotangent from its contacts (forest_engine.grad_clip).
 
     jax_ffi.init(model=model, foot_pairs=[])
     adj = SoftAdjoint(model, precontact=True, max_geom_pairs=12, max_contact_points=30)
@@ -288,17 +288,17 @@ class SoftAdjoint:
         jax.ffi.register_ffi_target(self._target, jax.ffi.pycapsule(lib.DkSoftBwd), platform="CUDA")
 
     def backward(self, tape, friction, com, g_qpos, g_qvel, soft, *, substeps, soft_grad=True,
-                 contact_stop_grad=False, contact_grad_clip_wrt_med=0.0):
+                 contact_stop_grad=False, collision_grad_clip_wrt_med=0.0):
         """jax_ffi.backward of a tape with the softened rows: (g_qpos, g_qvel, g_ctrl, info, g_soft), then g_params and
         g_friction in a build with params. soft: softening()'s parameters, (9,) or one row per world, (B, 9); g_soft: each
         world's gradient by its own, (B, 9), or None with soft_grad False, which saves its time. The precontact solimp
-        takes part in a precontact build only. contact_grad_clip_wrt_med: forest_engine.grad_clip's k (0: no clip), whose
+        takes part in a precontact build only. collision_grad_clip_wrt_med: forest_engine.grad_clip's k (0: no clip), whose
         median is over the worlds of the call."""
         import jax
         import jax.numpy as jnp
-        clip = np.float32(contact_grad_clip_wrt_med)
+        clip = np.float32(collision_grad_clip_wrt_med)
         if not 0 <= clip < np.inf:
-            raise ValueError("soft_adjoint: contact_grad_clip_wrt_med must be finite and >= 0")
+            raise ValueError("soft_adjoint: collision_grad_clip_wrt_med must be finite and >= 0")
         B, f32, info = tape.shape[0], jnp.float32, self.info
         nu, npw = info["nu"], info["param_words"]
         outs = [jax.ShapeDtypeStruct((B, n), f32) for n in (info["nq"], info["nv"], nu + (npw + 1 if npw else 0))]

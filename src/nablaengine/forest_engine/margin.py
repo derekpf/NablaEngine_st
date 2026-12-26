@@ -114,7 +114,6 @@ _CP_EDITS = (("    if (dot3_rn(dif, n) > c_grbound[g2]) return;",
               "rb = RADD(RADD(c_grbound[g1], c_grbound[g2]), PMARGIN(pair));  // (margin)\n"
               "    if (dot3_rn(dif, dif) > RMUL(rb, rb)) return;"))
 _THRESH = re.compile(r"if \((dist|d4\[i\]) < 0\.f\) (add_contact|add_sphere_contact)\(s, pair, ")
-_PARALLEL = "        if (dist <= 0.f) {\n"
 _REPLAY = re.compile(r"\n( *)const int br = adj_pair_geom(_aux)?\(pair, slot, (s\.taux\[c\], )?s\.gx, s\.gq, &d, p, "
                      r"fr, &nu, nullptr, nullptr[^\n]*\);\n")
 
@@ -150,9 +149,6 @@ def engine(src, m):
     if n < 1:
         raise RuntimeError("forest_engine.margin: collide_pair's contact tests")
     fn = _THRESH.sub(lambda mt: f"if ({mt.group(1)} < PMARGIN(pair)) {mt.group(2)}(s, pair, ", fn)
-    if fn.count(_PARALLEL) > 1:
-        raise RuntimeError("forest_engine.margin: capsule-capsule's parallel candidates")
-    fn = fn.replace(_PARALLEL, "        if (dist <= PMARGIN(pair)) {  // (margin: MuJoCo Warp's capsule_capsule)\n")
     left = re.findall(r"[^\n]*(?:< 0\.f|<= 0\.f)\)[^\n]*add_(?:sphere_)?contact\(s, pair[^\n]*", fn)
     if left:
         raise RuntimeError(f"forest_engine.margin: collide_pair's contact tests without the margin: {left[:3]}")

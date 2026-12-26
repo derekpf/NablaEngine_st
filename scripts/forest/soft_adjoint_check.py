@@ -6,7 +6,7 @@ Reference: the residual r(x, a) = M a - qfrc_smooth - J' f(J a - aref) with the 
 at the state x and MuJoCo C's hard solution a*. The softened step takes a(x) = a* - (dr/da)^-1 (r(x, a*) - r(x0, a*));
 its gradient is a central difference. The contacts are those of the model with its margins widened by the precontact
 width; their points and frames are constants (contact_stop_grad) and their distances move with the bodies.
-contact_grad_clip_wrt_med: the geoms' cotangents from the distances' derivatives, scaled per geom; and, with moving
+collision_grad_clip_wrt_med: the geoms' cotangents from the distances' derivatives, scaled per geom; and, with moving
 contact points and frames (clip_exact; also on BOXES, contacts between bodies and with the world's box and capsule),
 from MuJoCo C's step with the geom moved on its body.
 Prints each option set's relative gradient error per world (qpos in tangent coordinates, qvel, ctrl), how far the options
@@ -82,8 +82,8 @@ SMOOTH = dict(stickslip=0.1, liftoff=0.3, limit=0.5, frictionloss=0.5)
 PRECONTACT = dict(precontact_solimp=(0.1, 0.6, 0.1, 0.3, 3.0))
 OPTIONS = {"stop_grad": {}, "stickslip": dict(stickslip=0.1), "liftoff": dict(liftoff=0.3), "limit": dict(limit=0.5),
            "frictionloss": dict(frictionloss=0.5), "smoothing": SMOOTH, "precontact": PRECONTACT,
-           "all": {**SMOOTH, **PRECONTACT}, "clip": dict(contact_grad_clip_wrt_med=0.5),
-           "all_clip": {**SMOOTH, **PRECONTACT, "contact_grad_clip_wrt_med": 0.5}}
+           "all": {**SMOOTH, **PRECONTACT}, "clip": dict(collision_grad_clip_wrt_med=0.5),
+           "all_clip": {**SMOOTH, **PRECONTACT, "collision_grad_clip_wrt_med": 0.5}}
 
 
 def soft_relu(x):
@@ -393,9 +393,9 @@ def main():
     row_options = lambda opt: {k: x for k, x in opt.items() if k in SMOOTH or k in PRECONTACT}
     failed, hard = False, None
     for name, opt in OPTIONS.items():
-        soft, k = soft_adjoint.softening(**row_options(opt)), opt.get("contact_grad_clip_wrt_med", 0.0)
+        soft, k = soft_adjoint.softening(**row_options(opt)), opt.get("collision_grad_clip_wrt_med", 0.0)
         g = adjoints["precontact_solimp" in opt].backward(tape, one, com, gq, gv, soft, substeps=1, contact_stop_grad=True,
-                                                          contact_grad_clip_wrt_med=k)
+                                                          collision_grad_clip_wrt_med=k)
         got = [np.concatenate([tangent(m, q[w], np.asarray(g[0][w], float)), g[1][w], g[2][w]]) for w in range(n)]
         refs = [Reference(m, q[w], v[w], u[w], opt) for w in range(n)]
         if k:
@@ -414,11 +414,11 @@ def main():
         print(f"{name:13s} error median {np.median(err):.1e} max {max(err):.1e}   change from the hard rows "
               f"median {np.median(moved):.1e} max {max(moved):.1e}   parameters {max(perr, default=0.0):.1e}")
     k, hard_rows = 0.5, soft_adjoint.softening()
-    g = adjoints[False].backward(tape, one, com, gq, gv, hard_rows, substeps=1, contact_grad_clip_wrt_med=k)[0]
+    g = adjoints[False].backward(tape, one, com, gq, gv, hard_rows, substeps=1, collision_grad_clip_wrt_med=k)[0]
     failed |= report("clip_exact", m, q, g, clip_exact(m, q, v, u, wq, wv, k))
     S, soft = 4, soft_adjoint.softening(**SMOOTH, **PRECONTACT)
     tape = jax_ffi.forward(f(q), f(v), f(0 * v), f(u), one, com, iterations=50, substeps=S, tape=True)[4]
-    clipped = lambda tape, *g, S: adjoints[True].backward(tape, one, com, *g, soft, substeps=S, contact_grad_clip_wrt_med=k)
+    clipped = lambda tape, *g, S: adjoints[True].backward(tape, one, com, *g, soft, substeps=S, collision_grad_clip_wrt_med=k)
     whole, parts, gu, gs = clipped(tape, gq, gv, S=S), (gq, gv), 0.0, 0.0
     for record in jnp.split(tape, S, axis=1)[::-1]:
         *parts, du, _, ds = clipped(record, *parts, S=1)
@@ -433,7 +433,7 @@ def main():
     com = jnp.zeros((n, jax_ffi._com_words()), jnp.float32)
     tape = jax_ffi.forward(ahead(q), ahead(v), ahead(0 * v), f(u), one, com, iterations=50, substeps=S, tape=True)[4]
     g = soft_adjoint.SoftAdjoint(m, precontact=True).backward(tape, one, com, ahead(gq), ahead(gv), soft, substeps=S,
-                                                              contact_grad_clip_wrt_med=k)
+                                                              collision_grad_clip_wrt_med=k)
     g = (g[0][:, SPARE:], g[1][:, SPARE:], g[2], g[4])
     err = max(float(abs(a - b).max() / abs(b).max()) for a, b in zip(g, (*whole[:3], whole[4])))
     failed |= err > 1e-3
@@ -447,7 +447,7 @@ def main():
     wq, wv = rng.normal(size=m.nq), rng.normal(size=m.nv)
     gq, gv, adj = f(np.tile(wq, (n, 1))), f(np.tile(wv, (n, 1))), soft_adjoint.SoftAdjoint(m)
     for k in (1e9, 0.5):
-        g = adj.backward(tape, one, com, gq, gv, hard_rows, substeps=1, contact_grad_clip_wrt_med=k)[0]
+        g = adj.backward(tape, one, com, gq, gv, hard_rows, substeps=1, collision_grad_clip_wrt_med=k)[0]
         failed |= report(f"boxes k={k:g}", m, q, g, clip_exact(m, q, v, u, wq, wv, k))
     return int(failed)
 

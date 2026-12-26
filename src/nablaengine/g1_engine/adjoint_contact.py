@@ -53,7 +53,7 @@ static_assert(!HAS_BOX && NFLOSS == 0, "the contact adjoint is for the mjlab mod
 // adj_contact_geom's branch bits (its return value; -1: a type combination without a VJP)
 #define ADJ_BR_FREE1 1      // capsule-capsule: segment parameter x1 free (inside, not clamped)
 #define ADJ_BR_FREE2 2      // capsule-capsule x2 / sphere-capsule t free
-#define ADJ_BR_PARALLEL 4   // capsule-capsule parallel branch (|det| < 1e-15), the tape's slot = the candidate
+#define ADJ_BR_PARALLEL 4   // capsule-capsule parallel axes, the tape's slot = the end
 #define ADJ_BR_FALLBACK 8   // plane-capsule: the projected axis is shorter than 0.5, the frame uses make_frame's basis
 #define ADJ_BR_FRAME_Z 16   // the frame's basis vector is e_z (|n_y| >= 0.5), else e_y
 """
@@ -363,20 +363,16 @@ __device__ __noinline__ int adj_contact_geom(int t1, int t2, int slot, const flo
     return br;
   }
   if (t1 != 2 || t2 != 2) return -1;
-  // capsule-capsule: segment parameters (x1, x2) by the forward's clamp cascade (or the parallel candidate `slot`); the
+  // capsule-capsule: segment parameters (x1, x2) by the forward's clamps (parallel axes: from the end `slot`); the
   // free ones solve their rows of G x = h, G = [ma mb; mb mc], h = (u, v), the others are fixed at +-1
   CapCap cc;
   capcap_setup(p1, q1, sz1[1], p2, q2, sz2[1], cc);
-  const float *a1 = cc.a1, *a2 = cc.a2, *dif = cc.dif;
+  const float *a1 = cc.a1, *a2 = cc.a2, *dif = cc.dif, *w = cc.w;
   const float ma = cc.ma, mb = cc.mb, mc = cc.mc, det = cc.det;
-  float x1, x2, raw;
-  bool f1, f2;  // a clamp to [-1, 1] leaves x free for -1 <= raw < 1 (wp.clamp's gradient rule)
-  if (fabsf(det) >= 1e-15f) capcap_params(cc, &x1, &x2, &f1, &f2, &raw);
-  else {  // parallel: candidate e = slot of the forward's loop
-    br |= ADJ_BR_PARALLEL;
-    capcap_candidate(cc, slot, &x1, &x2, &f1, &f2, &raw);
-  }
-  (void)raw;
+  float x1, x2;
+  bool f1, f2;  // a clamp to [-1, 1] leaves x free for -1 <= x < 1 before it (wp.clamp's gradient rule)
+  capcap_params(cc, slot, &x1, &x2, &f1, &f2);
+  if (capcap_parallel(cc)) br |= ADJ_BR_PARALLEL;
   if (f1) br |= ADJ_BR_FREE1;
   if (f2) br |= ADJ_BR_FREE2;
   *nu = capcap_core(p1, p2, cc, x1, x2, sz1[0], sz2[0], dist, pos, n);
@@ -387,13 +383,7 @@ __device__ __noinline__ int adj_contact_geom(int t1, int t2, int slot, const flo
     // c_k = x_k + s_k x_k: xbar_k += cbar_k, sbar_k += x_k cbar_k, x_k bar = s_k . cbar_k (free ones only); then
     // z = G_FF^-1 xbar_F (0 off F), hbar = z, Gbar = -z x' (sym.): mabar = -z1 x1, mbbar = -(z1 x2 + z2 x1),
     // mcbar = -z2 x2
-    float s1b[3], s2b[3], xb1, xb2, w[3];
-    cross(a1, a2, w);
-    float ww = dot3(w, w);  // = det = ma mc - mb^2 without its cancellation
-    // exactly parallel float32 axes can still take the non-parallel branch (det is FMA rounding noise, >= 1e-15): w
-    // is then 0, so below sin^2(theta) = 1e-12 the general chain runs and G is inverted with the forward's det, as
-    // MuJoCo Warp does (large but finite)
-    bool wok = ww > 1e-12f * ma * mc;
+    float s1b[3], s2b[3], xb1, xb2;
 #if DK_ADJ_PARALLEL
     // near parallel with both parameters free (DK_ADJ_PARALLEL): the closest points slide along the axes
     // with derivatives of order nu / sin^2(theta) (a tilt of one axis against the other), the normal n = sg w / |w|
@@ -401,9 +391,9 @@ __device__ __noinline__ int adj_contact_geom(int t1, int t2, int slot, const flo
     // below): the contact moves with the two material points p_k + a_k x_k, its frame by the sphere core's
     // kappa(nu) (I - n n'). By the envelope theorem the distance's derivative stays the exact one (d dist / dx = 0 at
     // the interior minimum); what is approximated is the contact point's sliding and the normal's turning
-    if (f1 && f2 && ww < DK_ADJ_PARALLEL_EPS * ma * mc) f1 = f2 = false;
+    if (f1 && f2 && det < DK_ADJ_PARALLEL_EPS * ma * mc) f1 = f2 = false;
 #endif
-    if (f1 && f2 && *nu > 0.f && wok) {
+    if (f1 && f2 && *nu > 0.f) {
       // both parameters free (C0): c2 - c1 is normal to both axes, so n = sg w / |w| exactly and the normal's
       // derivative goes to the axes alone, dn = sg (I - n n') dw / |w|. The general chain (sphere_core_vjp, then x
       // through G) gives the same in exact arithmetic but as a sum of terms of order 1/nu that cancel to order 1
@@ -412,7 +402,7 @@ __device__ __noinline__ int adj_contact_geom(int t1, int t2, int slot, const flo
       const float* pb = cot + 1;
       float hp = sz1[0] + 0.5f * (*dist), dt = cot[0] + 0.5f * dot3(n, pb), t[3], u1[3], u2[3];
       for (int k = 0; k < 3; k++) t[k] = nb[k] + hp * pb[k];
-      float nt = dot3(n, t), f = adj_kappa_nu(*nu) * rsqrtf(ww);
+      float nt = dot3(n, t), f = adj_kappa_nu(*nu) * rsqrtf(det);
       if (dot3(n, w) < 0.f) f = -f;
       for (int k = 0; k < 3; k++) t[k] = f * (t[k] - n[k] * nt);  // sg (I - n n') ntot / |w|
       cross(a2, t, u1);
@@ -428,8 +418,7 @@ __device__ __noinline__ int adj_contact_geom(int t1, int t2, int slot, const flo
       xb1 = f1 ? dot3(a1, c1b) : 0.f; xb2 = f2 ? dot3(a2, c2b) : 0.f;
     }
     float z1 = 0.f, z2 = 0.f;
-    float gd = wok ? ww : det;
-    if (f1 && f2) { z1 = (mc * xb1 - mb * xb2) / gd; z2 = (ma * xb2 - mb * xb1) / gd; }
+    if (f1 && f2) { z1 = (mc * xb1 - mb * xb2) / det; z2 = (ma * xb2 - mb * xb1) / det; }
     else if (f1) z1 = xb1 / ma;
     else if (f2) z2 = xb2 / mc;
     float mab = -z1 * x1, mbb = -(z1 * x2 + z2 * x1), mcb = -z2 * x2, db[3];

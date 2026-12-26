@@ -856,9 +856,10 @@ __device__ __forceinline__ float segment_point(const float* p1, const float* p2,
   return raw;
 }
 
-// capsule-capsule (MuJoCo Warp's capsule_capsule): the segments p_k + x_k a_k, x_k in [-1, 1], with the scaled axes
-// a_k = hl_k R_k e_z, dif = p1 - p2, the normal equations [ma mb; mb mc] x = (u, v) and det = ma mc - mb^2
-struct CapCap { float a1[3], a2[3], dif[3], ma, mb, mc, u, v, det; };
+// capsule-capsule: the segments p_k + x_k a_k, x_k in [-1, 1], with the scaled axes a_k = hl_k R_k e_z, dif = p1 - p2,
+// the normal equations [ma mb; mb mc] x = (u, v), w = a1 x a2 and their determinant det = |w|^2, which ma mc - mb^2 loses
+// to rounding for nearly parallel axes
+struct CapCap { float a1[3], a2[3], dif[3], w[3], ma, mb, mc, u, v, det; };
 __device__ __forceinline__ void capcap_setup(const float* p1, const float* q1, float hl1, const float* p2,
                                              const float* q2, float hl2, CapCap& c) {
   zaxis_rn(q1, c.a1);
@@ -866,44 +867,27 @@ __device__ __forceinline__ void capcap_setup(const float* p1, const float* q1, f
   for (int k = 0; k < 3; k++) { c.a1[k] = RMUL(c.a1[k], hl1); c.a2[k] = RMUL(c.a2[k], hl2); c.dif[k] = RSUB(p1[k], p2[k]); }
   c.ma = dot3_rn(c.a1, c.a1); c.mb = -dot3_rn(c.a1, c.a2); c.mc = dot3_rn(c.a2, c.a2);
   c.u = -dot3_rn(c.a1, c.dif); c.v = dot3_rn(c.a2, c.dif);
-  c.det = RFMA(c.ma, c.mc, -RMUL(c.mb, c.mb));
+  cross_rn(c.a1, c.a2, c.w);
+  c.det = dot3_rn(c.w, c.w);
 }
-// the segment parameters where |det| >= 1e-15: the unconstrained minimum, then the clamp cascade. f1, f2: x1 / x2 free
-// (not fixed at +-1; wp.clamp's gradient rule lo <= raw < hi for the clamp of x1 in the cascade's second stage), raw:
-// x1 before that clamp (0 if it did not happen)
-__device__ __forceinline__ void capcap_params(const CapCap& c, float* x1o, float* x2o, bool* f1, bool* f2, float* raw) {
-  float x1 = RFMA(c.mc, c.u, -RMUL(c.mb, c.v)) / c.det, x2 = RFMA(c.ma, c.v, -RMUL(c.mb, c.u)) / c.det;
-  *f1 = *f2 = true;
-  *raw = 0.f;
-  if (x1 > 1.f) { x1 = 1.f; x2 = RSUB(c.v, c.mb) / c.mc; *f1 = false; }
-  else if (x1 < -1.f) { x1 = -1.f; x2 = RADD(c.v, c.mb) / c.mc; *f1 = false; }
-  if (x2 > 1.f || x2 < -1.f) {
-    bool hi = x2 > 1.f;
-    x2 = hi ? 1.f : -1.f;
-    *raw = hi ? RSUB(c.u, c.mb) / c.ma : RADD(c.u, c.mb) / c.ma;
-    x1 = fminf(fmaxf(*raw, -1.f), 1.f);
-    *f1 = *raw >= -1.f && *raw < 1.f;
-    *f2 = false;
-  }
-  *x1o = x1; *x2o = x2;
+// parallel axes (to 1e-4 rad), as MuJoCo's mjc_segWeights: a contact at each end of the segments' overlap
+__device__ __forceinline__ bool capcap_parallel(const CapCap& c) { return c.det <= RMUL(1e-8f, RMUL(c.ma, c.mc)); }
+// x clamped to [-1, 1]; whether it is free there (wp.clamp's gradient rule: -1 <= x < 1)
+__device__ __forceinline__ bool capcap_clamp(float x, float* y) {
+  *y = fminf(fmaxf(x, -1.f), 1.f);
+  return x >= -1.f && x < 1.f;
 }
-// candidate e = 0..3 of the parallel case (|det| < 1e-15): an end of one segment (e = 0, 1: x1 = +1, -1; 2, 3: x2 =
-// +1, -1) and the other's clamped closest parameter (raw before its clamp); f1, f2 as capcap_params
-__device__ __forceinline__ void capcap_candidate(const CapCap& c, int e, float* x1, float* x2, bool* f1, bool* f2,
-                                                 float* raw) {
-  if (e < 2) {
-    *x1 = e == 0 ? 1.f : -1.f;
-    *raw = e == 0 ? RSUB(c.v, c.mb) / c.mc : RADD(c.v, c.mb) / c.mc;
-    *x2 = fminf(fmaxf(*raw, -1.f), 1.f);
-    *f1 = false;
-    *f2 = *raw >= -1.f && *raw < 1.f;
-  } else {
-    *x2 = e == 2 ? 1.f : -1.f;
-    *raw = e == 2 ? RSUB(c.u, c.mb) / c.ma : RADD(c.u, c.mb) / c.ma;
-    *x1 = fminf(fmaxf(*raw, -1.f), 1.f);
-    *f2 = false;
-    *f1 = *raw >= -1.f && *raw < 1.f;
+// the closest points' parameters, clamped one after the other; of parallel axes those from the end x1 = 1 (e = 0) or
+// -1 (e = 1). f1, f2: x1 / x2 free, not fixed at +-1
+__device__ __forceinline__ void capcap_params(const CapCap& c, int e, float* x1, float* x2, bool* f1, bool* f2) {
+  if (capcap_parallel(c)) { *x1 = e ? -1.f : 1.f; *f1 = false; }
+  else {
+    float t[3];
+    cross_rn(c.a2, c.dif, t);
+    *f1 = capcap_clamp(dot3_rn(t, c.w) / c.det, x1);
   }
+  *f2 = capcap_clamp(RFMA(-c.mb, *x1, c.v) / c.mc, x2);
+  if (!*f2) *f1 = capcap_clamp(RFMA(-c.mb, *x2, c.u) / c.ma, x1);
 }
 // the sphere core on the closest points p_k + x_k a_k (radii r1, r2): returns nu, as sphere_sphere
 __device__ __forceinline__ float capcap_core(const float* p1, const float* p2, const CapCap& c, float x1, float x2,
@@ -1544,22 +1528,13 @@ __device__ DK_INL_COLLIDE void collide_pair(S& s, int pair) {
   if (t1 == 2 && t2 == 2) {  // capsule-capsule
     CapCap cc;
     capcap_setup(p1, q1, sz1[1], p2, q2, sz2[1], cc);
-    float dist, pos[3], n[3], x1, x2, raw;
+    float dist, pos[3], n[3], x1, x2;
     bool f1, f2;
-    if (fabsf(cc.det) >= 1e-15f) {
-      capcap_params(cc, &x1, &x2, &f1, &f2, &raw);
+    const int ends = capcap_parallel(cc) ? 2 : 1;
+    for (int e = 0; e < ends; e++) {
+      capcap_params(cc, e, &x1, &x2, &f1, &f2);
       float nu = capcap_core(p1, p2, cc, x1, x2, sz1[0], sz2[0], &dist, pos, n);
-      if (dist < 0.f) add_sphere_contact(s, pair, 0, nu, dist, pos, n);
-    } else {
-      int cnt = 0;
-      for (int e = 0; e < 4 && cnt < 2; e++) {
-        capcap_candidate(cc, e, &x1, &x2, &f1, &f2, &raw);
-        float nu = capcap_core(p1, p2, cc, x1, x2, sz1[0], sz2[0], &dist, pos, n);
-        if (dist <= 0.f) {
-          cnt++;
-          if (dist < 0.f) add_sphere_contact(s, pair, e, nu, dist, pos, n);
-        }
-      }
+      if (dist < 0.f) add_sphere_contact(s, pair, e, nu, dist, pos, n);
     }
     return;
   }
