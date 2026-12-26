@@ -700,8 +700,7 @@ def sec_midphase():
             texts[v] = adjoint.cuda_source(f)
         os.environ.pop("DK_MIDPHASE")
         res["off_same"] = texts["auto"] == texts["0"] == base and "MIDPHASE" not in base
-        res["on_1"] = ("#define MIDPHASE 1" in texts["1"] and "#define MP_GROUPS 0" in texts["1"]
-                       and "#if HAS_DEFER || MIDPHASE" in texts["1"])
+        res["on_1"] = "#define MIDPHASE 1" in texts["1"] and "#define MP_GROUPS 0" in texts["1"]
         res["on_2"] = "#define MP_GROUPS 1" in texts["2"]
         xml = """<mujoco><worldbody><geom name="floor" type="plane" size="2 2 0.1"/>
           <body name="a" pos="0 0 0.5"><freejoint/><geom name="ga" type="box" size="0.1 0.1 0.1"/>

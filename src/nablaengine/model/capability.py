@@ -423,9 +423,9 @@ def check_forest(m, foot_pairs=None, com_body=None):
     """The forest engine's CapabilityReport of model m (scope "forest"; nablaengine.forest_engine, docs/engines.md):
     the codes of check() where the requirement is the same (H4, H12, H13, H15, H17, H22, H24a, H25, H30; H25 without the
     equality constraints, which H25e checks, and the fixed tendons, which H25t checks: forest_engine.equality /
-    tendon), T1-T14 for the
+    tendon), T1-T16 for the
     forest engine's own requirements on structure, actuators, geoms, integrator, options, contact margins, contact
-    supports, solref forms and the elliptic cone, and T0 for an assumption of
+    supports, solref forms, the elliptic cone, unmodeled fields and disable flags, and T0 for an assumption of
     its constant packing (forest_engine.source / step) that the explicit checks do not name. com_body: the body that
     takes the per-world COM offset (None: none, the forest engine's default). Unlike check()'s scopes, physics fields
     the forest engine does not model are checked only where listed here."""
@@ -584,6 +584,14 @@ def check_forest(m, foot_pairs=None, com_body=None):
         "constraints or tendons, at most 31 bodies and 64 dofs, islands on)",
         dict(noslip_iterations=int(m.opt.noslip_iterations),
              disableactuator=int(m.opt.disableactuator), noslip=nsbad[:4]))
+    limits, floss = np.asarray(m.jnt_limited).any(), (m.dof_frictionloss > 0).any()
+    ctrl = [a for a in range(int(m.nu)) if m.actuator_ctrllimited[a] and a not in general]
+    unread = [flag.name for flag, has in (
+        (D.mjDSBL_CONTACT, m.npair), (D.mjDSBL_CONSTRAINT, m.npair or limits or floss), (D.mjDSBL_LIMIT, limits),
+        (D.mjDSBL_FRICTIONLOSS, floss), (D.mjDSBL_SPRING, np.any(m.jnt_stiffness)),
+        (D.mjDSBL_DAMPER, np.any(m.dof_damping)), (D.mjDSBL_CLAMPCTRL, ctrl)) if m.opt.disableflags & int(flag) and has]
+    add("T16", not unread, "no disable flag of contacts, joint limits, joint friction, springs or dampers, or ctrl "
+        "clamping that the model has (nablaengine.envs.convert.to_engine removes what they disable)", unread)
     tendon = load("nablaengine.forest_engine", FOREST, "tendon")
     tbad = tendon.check(m)
     spatial = [t for t, why in tbad if why.startswith("spatial")]

@@ -213,8 +213,8 @@ def engine_text(m, foot_pairs, com_body, max_contacts=None, max_rows=None, terra
     """The forest engine's text a query library is built on and its inputs: a dict with m (the build's model:
     object_size's bound model with that field), params, ter ((TerrainConfig, robot terrain geoms) or None), consts
     (packed constants), load (the constant loader, asynchronous on stream st), engine (adjoint.cuda_source's text,
-    include removed), mc (the contact capacity), mr (the row capacity or None). terrain: a TerrainConfig; params:
-    per-world physics parameters (nablaengine.params). Not both (ValueError)."""
+    include and k_adjoint removed), mc (the contact capacity), mr (the row capacity or None). terrain: a TerrainConfig;
+    params: per-world physics parameters (nablaengine.params). Not both (ValueError)."""
     import re
     from nablaengine.forest_engine import adjoint, host, object_size, world_params
     from nablaengine import engines, jax_ffi
@@ -242,7 +242,7 @@ def engine_text(m, foot_pairs, com_body, max_contacts=None, max_rows=None, terra
     mc_in, mr_in, mc, _ = jax_ffi.capacity(m, terrain, max_contacts, max_rows)
     engine = adjoint.cuda_source(m, mc_in, ter, **({"max_rows": mr_in} if mr_in is not None else {}),
                                  **({"params": params} if params else {}))
-    engine = engine.replace("#include <cuda_runtime.h>\n", "")
+    engine = engine[:engine.index("\n__global__ void k_adjoint(")].replace("#include <cuda_runtime.h>\n", "") + "\n"
     return dict(m=m, params=params, ter=ter, consts=consts, load=load, engine=engine, mc=mc, mr=mr_in)
 
 

@@ -423,9 +423,6 @@ EDITS = (
     ("// world poses of the collision geoms (position, rotation quaternion) from the body poses\n",
      HELPER + "// world poses of the collision geoms (position, rotation quaternion) from the body poses\n"),
     ("    int ncand = 0;\n#if BROAD_GROUPS\n", "    int ncand = 0;\n" + DEVICE),
-    ("#if HAS_DEFER\n  sort_contacts(s, lane);  // (the order of the split forward's, whose k_ccd appends in no fixed order)\n",
-     "#if HAS_DEFER || MIDPHASE\n  sort_contacts(s, lane);  // (the order of the split forward's, whose k_ccd appends in no fixed "
-     "order;\n  // the mid-phase: the lanes' order of arrival depends on the compiled code around collide_pair)\n"),
 )
 
 

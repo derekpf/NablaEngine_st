@@ -215,7 +215,7 @@ def _hlo_tape_ops(text, B, cols):
     return out
 
 
-REMAT_MODES = ("none", "default", "tape", "named")
+REMAT_MODES = ("none", "default", "tape", "named", "contacts")
 
 
 def _window_setup(args):
@@ -240,13 +240,14 @@ def _window_setup(args):
         def body(carry, x):
             q, v, w = carry
             th, k = x
-            q, v, w = F.step(q, v, w, u0 + th, fr, com)
-            return (q, v, w), step_loss(q, v, k)
+            q, v, w, *con = F.step(q, v, w, u0 + th, fr, com, contacts=remat == "contacts")
+            aux = [jnp.sum(jnp.where(t["valid"], t["dist"], 0.0)) for t in map(F.contact_table, con)]
+            return (q, v, w), sum(aux, step_loss(q, v, k))
         if remat == "default":
             body = jax.checkpoint(body)
         elif remat == "tape":
             body = jax.checkpoint(body, policy=jax.checkpoint_policies.save_only_these_names(F.TAPE_NAME))
-        elif remat == "named":
+        elif remat in ("named", "contacts"):  # (contacts: with the contact table in the loss)
             body = jax.checkpoint(body, policy=F.remat_policy())
         _, ls = jax.lax.scan(body, (q0, v0, w0), (theta, jnp.arange(H)))
         return jnp.sum(ls)
@@ -323,18 +324,18 @@ def _remat_runs(args):
             continue
         g = np.load(work / f"{mode}.npz")
         runs[mode]["bitwise_vs_no_remat"] = {k: same_bits(g[k], ref[k]) for k in ref.files}
-    expect = dict(none=H, default=2 * H, tape=2 * H, named=H)
+    expect = dict(none=H, default=2 * H, tape=2 * H, named=H, contacts=H)
     calls = {m: {loss: (r.get(loss, {}).get("fwd_calls"), r.get(loss, {}).get("bwd_calls")) for loss in
                  ("quadratic", "linear")} for m, r in runs.items()}
-    named = runs.get("named", {})
+    kept = [runs[m] for m in ("named", "contacts")]
     from nablaengine import jax_ffi as F
     res = dict(modes=runs, forward_backward_calls=calls, expected_forward_calls=expect,
                as_expected={m: all(c[0] == expect[m] for c in calls[m].values()) for m in calls},
                policy="jax.checkpoint(body, policy=jax_ffi.remat_policy()) = "
                       f"save_only_these_names{tuple(F.REMAT_NAMES)}")
-    res["pass"] = bool("error" not in named and all(named[loss]["fwd_calls"] == H and named[loss]["bwd_calls"] == H
-                                                     for loss in ("quadratic", "linear"))
-                       and named.get("bitwise_vs_no_remat") and all(named["bitwise_vs_no_remat"].values()))
+    res["pass"] = all("error" not in r and all(r[loss]["fwd_calls"] == H and r[loss]["bwd_calls"] == H
+                                               for loss in ("quadratic", "linear"))
+                      and bool(r.get("bitwise_vs_no_remat")) and all(r["bitwise_vs_no_remat"].values()) for r in kept)
     print("window remat", json.dumps(dict(calls=calls, pass_=res["pass"],
                                           times={m: r.get("quadratic", {}).get("window_seconds") for m, r in runs.items()},
                                           peak={m: r.get("quadratic", {}).get("peak_minus_before")

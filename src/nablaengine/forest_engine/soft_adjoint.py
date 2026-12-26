@@ -321,6 +321,50 @@ __device__ __forceinline__ void soft_solimp_vjp(const float* solimp, const SoftC
 // adj_contact_one for a precontact contact: cw as its cs. The point and the frame are constants, and the distance moves
 // with the bodies' normal velocity at the point: the geoms' closest points share it, being on the normal through it.
 // Returns the contact's bodies as adj_contacts packs them, -1 for none
+// the cotangent dbar of the distance of two bodies' closest or deepest points, at p along n, as a wrench on each body
+// about its origin (f: body b1's, b2's)
+__device__ __forceinline__ void soft_distance_vjp(const Adj& s, int b1, int b2, const float* p, const float* n,
+                                                  float dbar, float* f) {
+  for (int g = 0; g < 2; g++, f += 6) {
+    const float* X = s.X[g ? b2 : b1];
+    float r[3];
+    for (int t = 0; t < 3; t++) { f[t] = (g ? dbar : -dbar) * n[t]; r[t] = p[t] - X[t]; }
+    cross(r, f, f + 3);
+  }
+}
+#if CC_COOP_ON
+// whether a box pair's contact at p with distance d is at the deepest points of the two, those of the final EPA face
+// rec, whose unit normal is n; else it is one of the clipped faces' points, which slide along them as the boxes move
+__device__ __noinline__ bool soft_deepest(const Adj& s, int pair, const CyRec& rec, float d, const float* p, float* n) {
+  const int g1 = PG1(pair), g2 = PG2(pair);
+  float x[2][3][3], m[3][3], u[3], v[3], o[3], mid[3] = {0.f, 0.f, 0.f};  // the face's vertices per box, about p
+  for (int g = 0; g < 2; g++)
+    for (int k = 0; k < 3; k++) {
+      const int i = g ? g2 : g1, c = g ? rec.v2[k] : rec.v1[k];
+      const float* z = c_gsize + 3 * i;
+      const float l[3] = {c & 1 ? z[0] : -z[0], c & 2 ? z[1] : -z[1], c & 4 ? z[2] : -z[2]};
+      qrot(s.gq[i], l, x[g][k]);
+      for (int t = 0; t < 3; t++) x[g][k][t] += s.gx[i][t] - p[t];
+    }
+  for (int k = 0; k < 3; k++)
+    for (int t = 0; t < 3; t++) m[k][t] = x[0][k][t] - x[1][k][t];
+  for (int t = 0; t < 3; t++) { u[t] = m[1][t] - m[0][t]; v[t] = m[2][t] - m[0][t]; }
+  cross(u, v, n);
+  const float nn = dot3(n, n), size = sqrtf(nn), h = dot3(n, m[0]) / nn;
+  for (int t = 0; t < 3; t++) o[t] = h * n[t];  // the origin's projection on the face, and its barycentric weights
+  for (int k = 0; k < 3; k++) {
+    float a[3], b[3], w[3];
+    for (int t = 0; t < 3; t++) { a[t] = m[(k + 1) % 3][t] - o[t]; b[t] = m[(k + 2) % 3][t] - o[t]; }
+    cross(a, b, w);
+    const float weight = 0.5f * dot3(w, n) / nn;
+    for (int t = 0; t < 3; t++) mid[t] += weight * (x[0][k][t] + x[1][k][t]);
+  }
+  for (int t = 0; t < 3; t++) n[t] /= h < 0.f ? -size : size;
+  const float tol = 1e-5f * (c_grbound[g1] + c_grbound[g2]);
+  return fabsf(fabsf(h) * size + d) < tol && dot3(mid, mid) < tol * tol;
+}
+#endif
+
 __device__ __noinline__ int adj_separated_contact(const Adj& s, const float* row, float* cw) {
   const int pair = (int)__float_as_uint(row[0]), b1 = c_gbody[PG1(pair)], b2 = c_gbody[PG2(pair)];
   const float mu = PMU(pair), p[3] = {row[2], row[3], row[4]}, zero[3] = {0.f, 0.f, 0.f};
@@ -338,12 +382,7 @@ __device__ __noinline__ int adj_separated_contact(const Adj& s, const float* row
     soft_solimp_vjp(s.sf.solimp, curve, contact_invw(pair, mu), gth[2], cw + CS_N + 2);
   }
   for (int t = 0; t < 3; t++) cw[9 + t] = p[t];
-  for (int g = 0; g < 2; g++) {  // the distance's cotangent as a wrench on each body, about its origin
-    const float* X = s.X[g ? b2 : b1];
-    float r[3], *f = cw + 12 + 6 * g;
-    for (int t = 0; t < 3; t++) { f[t] = (g ? dbar : -dbar) * fr[t]; r[t] = p[t] - X[t]; }
-    cross(r, f, f + 3);
-  }
+  soft_distance_vjp(s, b1, b2, p, fr, dbar, cw + 12);
 #if HAS_CONDIM4
   for (int t = 0; t < 9; t++) cw[24 + t] = AW[t];
 #endif
@@ -684,7 +723,15 @@ STOP_GRAD = ("  contact_pbar_motion(Wv, Wa, Wl, Ov, Oa, Ol, cot + 1);\n",
              "  if (s.sf.stop_grad)  // (soft_adjoint: the point and the frame are constants)\n"
              "    for (int t = 1; t < 13; t++) cot[t] = 0.f;\n"
              "  if (s.clip && !b1) clip_world(s, c, fr, cot);  // (grad_clip)\n")
-PRIMITIVE = ("  if (zone) {  // the primitive's VJP", "  if (active) {  // the primitive's VJP")
+PRIMITIVE = ("  if (zone) {  // the primitive's VJP", """#if CC_COOP_ON
+  float nf[3];
+  if (active && s.sf.stop_grad && CC_COOP_PAIR(pair) && crec.kind == 1 && soft_deepest(s, pair, crec, d, p, nf)) {
+    soft_distance_vjp(s, b1, b2, p, nf, cot[0], fg);  // (soft_adjoint: no replay for the distance alone)
+    if (!b1) for (int t = 0; t < 6; t++) fg[t] = 0.f;
+    crec.kind = -1;
+  } else
+#endif
+  if (active) {  // the primitive's VJP""")
 
 CONTACT_LOOP = (
     ("adj_contacts(Adj& s, int lane, float* dbg_in) {",

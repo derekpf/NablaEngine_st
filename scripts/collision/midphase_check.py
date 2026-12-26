@@ -1,18 +1,16 @@
 """The forest engine's collision mid-phase (nablaengine.forest_engine.midphase) against the plain broad phase.
 
-  run   build the forest engine's check binary (engine_step_check.forest_binary_source) of a scene three times: main
-        (DK_MIDPHASE=0), main with its contacts sorted by (pair, slot) after the collision (main_sorted, the order the
-        mid-phase builds use) and the mid-phase (DK_MIDPHASE=1, or --midphase 2); run them on the same states and check
+  run   build the forest engine's check binary (engine_step_check.forest_binary_source) of a scene twice: main
+        (DK_MIDPHASE=0) and the mid-phase (DK_MIDPHASE=1, or --midphase 2); run them on the same states and check
         (pass criteria) that the mid-phase's contact set equals main's in every world after one substep and that every
-        output is bitwise main_sorted's after one substep and after one control step (qpos, qvel, warm start, info
-        words, the last substep's contact table); against main itself the worlds that differ (the contact order) and
-        the largest qvel difference are reported. --profile: DK_PROFILE builds of main and the mid-phase, the per-phase
+        output is bitwise main's after one substep and after one control step (qpos, qvel, warm start, info words, the
+        last substep's contact table). --profile: DK_PROFILE builds of main and the mid-phase, the per-phase
         cycles; --time R: R interleaved timing rounds of main and the mid-phase (ms per control step of the forward,
         and of k_pre alone via DK_SPLIT_ONLY=1; the host program's CUDA events, --reps launches per round).
   ffi   the JAX and PyTorch interfaces (jax_ffi / torch_ffi) on the scene, one process each: a control step's outputs
         and the VJP of a random cotangent with respect to (qpos, qvel, ctrl); with the mid-phase PyTorch = JAX bit for
-        bit (the pass criterion), and against JAX without it (DK_MIDPHASE=0: main's unsorted contact order) the worlds
-        that differ and the largest relative difference per output (float32 order effects where the order differs).
+        bit (the pass criterion), and against JAX without it (DK_MIDPHASE=0) the worlds that differ and the largest
+        relative difference per output.
 
 Scenes (--scene): arm (scripts/collision/models/midphase_arm_box.xml: a 7-joint arm with a slide gripper and a free
 box), clutter_<n> (the arm scene with n more free boxes of mixed sizes piled in front of it, every box-box, floor-box,
@@ -194,14 +192,12 @@ def corpus(path, B):
     return z["qpos"][idx], z["qvel"][idx], z["ctrl"][idx]
 
 
-VARIANTS = ("main", "main_sorted", "midphase")
+VARIANTS = ("main", "midphase")
 
 
 def build(m, variant, profile, work, midphase="1"):
     """The forest engine's check binary of m for a variant of VARIANTS (and -DDK_PROFILE); (dir, source sha256).
-    main_sorted: main's text with the contacts sorted by (pair, slot) after the collision, as the mid-phase builds
-    (and the builds with deferred pairs) do: the bitwise reference of the mid-phase. midphase: the DK_MIDPHASE value of
-    the mid-phase variant (1, or 2 for the group level)."""
+    midphase: the DK_MIDPHASE value of the mid-phase variant (1, or 2 for the group level)."""
     import engine_step_check as E
     from nablaengine.cuda import compile_cuda
     old = os.environ.get("DK_MIDPHASE")
@@ -214,10 +210,6 @@ def build(m, variant, profile, work, midphase="1"):
         else:
             os.environ["DK_MIDPHASE"] = old
     assert ("#define MIDPHASE 1" in src) == (variant == "midphase"), "DK_MIDPHASE did not take effect"
-    if variant == "main_sorted":
-        x = "#if HAS_DEFER\n  sort_contacts(s, lane);"
-        assert src.count(x) == 1
-        src = src.replace(x, "#if 1\n  sort_contacts(s, lane);")
     if profile:
         x = "  __syncwarp();\n  substep_pre<1>(s, ctrl + (size_t)w * NU, lane, nullptr);  // (no tape: k_pre writes it)\n"
         if src.count(x) == 1:
@@ -328,11 +320,9 @@ def cmd_run(a):
                                    unsupported_worlds=int((outs["main"]["info"][:, 3] != 0).sum()))
             res["contact_sets_equal_main"] = contact_sets_equal(outs["main"], outs["midphase"])
             ok &= res["contact_sets_equal_main"]["worlds_differing"] == 0
-        diff = compare(outs["main_sorted"], outs["midphase"])
-        res[f"bitwise_vs_main_sorted_{label}"] = diff
+        diff = compare(outs["main"], outs["midphase"])
+        res[f"bitwise_vs_main_{label}"] = diff
         ok &= not any(diff.values())
-        res[f"vs_main_{label}"] = dict(worlds_differing=compare(outs["main"], outs["midphase"]),
-                                       qvel_rel_max=rel_max(outs["main"]["qvel"], outs["midphase"]["qvel"]))
     if a.profile:
         for v in ("main", "midphase"):
             d, _ = build(m, v, True, work, a.midphase)

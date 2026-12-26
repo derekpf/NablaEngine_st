@@ -831,7 +831,7 @@ def capbox_coop_hooks(dispatch, dev=CAPBOX_COOP_DEV):
          "    }\n", 1),
         ("    const unsigned skip = __ballot_sync(0xffffffffu, on && !use), mis = __ballot_sync(0xffffffffu, bad);\n",
          "#if CB_COOP_ON\n"
-         "    cb_coop(s, lane, cb >= 0 && CB_COOP_PAIR(pair, slot), pair, slot, cw);  // (model_hooks.capbox_coop_hooks)\n"
+         "    cb_coop(s, lane, on && cb >= 0 && CB_COOP_PAIR(pair, slot), pair, slot, cw);  // (capbox_coop_hooks)\n"
          "#endif\n"
          "    const unsigned skip = __ballot_sync(0xffffffffu, on && !use), mis = __ballot_sync(0xffffffffu, bad);\n",
          1),

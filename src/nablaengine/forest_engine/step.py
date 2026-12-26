@@ -1420,7 +1420,8 @@ template <class S>
 __device__ __forceinline__ bool cv_defer(S&, int) { return false; }
 
 // the contacts in canonical order: by (pair, slot) (unique keys), so that the order does not depend on the order in
-// which they were found (k_ccd's atomics); lane l moves its contacts l, l + 32, .. through registers
+// which they were found: the lanes diverge in collide_pair and append in the order the scheduler runs them, which can
+// change from run to run, as k_ccd's; lane l moves its contacts l, l + 32, .. through registers
 template <class S>
 __device__ void sort_contacts(S& s, int lane) {
   const int n = min(s.ncon, MAXCON);
@@ -2469,8 +2470,8 @@ __device__ void substep_pre(S& s, const float* ctrl, int lane, float* rec) {
   }
   __syncwarp();
   if constexpr (PHASE == 1) return;  // (k_pre_a: the caller hands the contacts and geom poses to k_ccd)
-#if HAS_DEFER
-  sort_contacts(s, lane);  // (the order of the split forward's, whose k_ccd appends in no fixed order)
+#if !HAS_TERRAIN  // (a terrain build sorts them with the terrain's: terrain_sort_contacts)
+  sort_contacts(s, lane);
 #endif
   }  // PHASE != 2
   PROF(2);

@@ -45,7 +45,7 @@ knobs. There are two kinds of `DK_*` knobs:
 | `DK_ENVS_FK` | `auto` | PyTorch envs kinematics form: `batched`, `bodies`, `auto` | rounding |
 | `DK_GJK_MJ4` | `0` | `1`: MuJoCo Warp's newer GJK termination rule | only in degenerate GJK cases |
 | `DK_CCD_NT` | `1` | tangents per pass in the native-CCD contact VJP: 1, 2, 3 or 6; larger uses more local memory | n > 1: rounding |
-| `DK_MIDPHASE` (experimental) | `auto` | forest collision mid-phase: `auto` (models naming groups), `0`, `1` (node level), `2` (node and group level) | rounding (contact order) |
+| `DK_MIDPHASE` (experimental) | `auto` | forest collision mid-phase: `auto` (models naming groups), `0`, `1` (node level), `2` (node and group level) | no |
 | `DK_FOREST_LATENCY` (experimental) | `0` | `1`: two warps per world for small batches (faster below a few hundred worlds, slower above); with mesh pairs `k_pre` collides them itself (V100, a hand with a mesh palm and a cube: forward -31% at 16 worlds) | no |
 | `DK_FOREST_FUSED` (experimental) | `0` | `1`: the forest FFI forward as one kernel per control step (`k_substep`) instead of two per substep, for small batches (RTX 3090, G1: 0.45 -> 0.41 ms at 1 world, 2.65 -> 8.60 ms at 4096). Not with the G1 engine, `DK_FOREST_LATENCY=1`, noslip or more than 64 dofs (`ValueError`); `init()` reports `forward: "fused"` | rounding on some models (bitwise on the G1) |
 | `DK_FOREST_TREE_CHOL` (experimental) | `0` | tree-sparse Cholesky for forest models with at most 64 dofs in one tree. `mass`: the mass-matrix factors; `1`: also the Newton factor where every contact pair is with a world geom or within one chain and there are no equality or tendon rows (e.g. Microduck). Other models: no effect (a warning). `init()` reports `tree_chol` | rounding |

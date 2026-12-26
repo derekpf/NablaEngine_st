@@ -198,7 +198,7 @@ _B2VJP_NEW = _B2VJP + """    if (fo_C != 0.f) {  // (foot_offset) the x term on 
       for (int t = 0; t < 3; t++) { fg[6 + t] -= fo_C * fo_aw[t]; fg[9 + t] += fo_C * u[t]; }
     }
 """
-_COOP_AT = ("    cb_coop(s, lane, cb >= 0 && CB_COOP_PAIR(pair, slot), pair, slot, cw);  // (model_hooks.capbox_coop_hooks)\n"
+_COOP_AT = ("    cb_coop(s, lane, on && cb >= 0 && CB_COOP_PAIR(pair, slot), pair, slot, cw);  // (capbox_coop_hooks)\n"
             "#endif\n")
 _COOP_FIX = """#if CB_COOP_ON
     if (cb >= 0 && CB_COOP_PAIR(pair, slot) && fop[4] != 0.f) {  // (foot_offset) the x term on the foot's pose

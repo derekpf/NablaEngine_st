@@ -9,6 +9,10 @@ width; their points and frames are constants (contact_stop_grad) and their dista
 collision_grad_clip_wrt_med: the geoms' cotangents from the distances' derivatives, scaled per geom; and, with moving
 contact points and frames (clip_exact; also on BOXES, contacts between bodies and with the world's box and capsule),
 from MuJoCo C's step with the geom moved on its body.
+Precontact on boxes just apart: BOXES, whose first pair is a sphere and a box, and TURNED, 8 contacts without native
+CCD. TURNED with native CCD, a corner, an edge or a face on the table: the gradient of the distance alone
+(contact_stop_grad), which skips the replay of a contact at the boxes' deepest points, against the one with every
+contact replayed.
 Prints each option set's relative gradient error per world (qpos in tangent coordinates, qvel, ctrl), how far the options
 move the gradient, and the largest relative error over the worlds of the gradient by a softness or a value of the
 precontact solimp; exit status 1 if a median exceeds 1e-3 or the worst world or parameter 1e-2, if the clipped gradient of
@@ -78,6 +82,17 @@ BOXES = """
   </contact>
 </mujoco>
 """
+TURNED = """
+<mujoco>
+  <option timestep="0.004" iterations="100" tolerance="1e-14"><flag nativeccd="disable"/></option>
+  <worldbody>
+    <geom name="table" type="box" size="0.1 0.1 0.05" contype="0"/>
+    <body name="box" pos="0 0 0.103" euler="0 0 45"><freejoint/>
+      <geom name="box" type="box" size="0.1 0.1 0.05" mass="0.3" contype="0"/></body>
+  </worldbody>
+  <contact><pair geom1="table" geom2="box"/></contact>
+</mujoco>
+"""  # (8 contacts)
 SMOOTH = dict(stickslip=0.1, liftoff=0.3, limit=0.5, frictionloss=0.5)
 PRECONTACT = dict(precontact_solimp=(0.1, 0.6, 0.1, 0.3, 3.0))
 OPTIONS = {"stop_grad": {}, "stickslip": dict(stickslip=0.1), "liftoff": dict(liftoff=0.3), "limit": dict(limit=0.5),
@@ -113,7 +128,7 @@ class Reference:
         self.a = self.d.qacc.copy()
         self.solimp = opt.get("precontact_solimp")
         width = self.solimp[2] if self.solimp else 0.0
-        wide = mujoco.MjModel.from_xml_string(SCENE)
+        wide = m.__copy__()
         wide.pair_margin[:] = width
         dw = mujoco.MjData(wide)
         dw.qpos[:] = q
@@ -307,6 +322,27 @@ def box_states(m, n):
     return q, v, np.zeros((n, 0))
 
 
+def lifted(m, q):
+    """The states q with every free body a little higher."""
+    q, rng = q.copy(), np.random.default_rng(2)
+    q[:, 2::7] += rng.uniform(0.002, 0.01, q[:, 2::7].shape)
+    return q
+
+
+def tumbled(m, n):
+    """States of TURNED's box in n orientations, a third of them close to flat, up to 1 mm into the table."""
+    rng, d, out = np.random.default_rng(3), mujoco.MjData(m), []
+    for w in range(n):
+        quat = rng.normal(size=4) * ([1, 0.03, 0.03, 1] if w % 3 == 0 else 1)
+        d.qpos[:7] = [*rng.uniform(-0.08, 0.08, 2), 0.3, *quat / np.linalg.norm(quat)]
+        while not d.ncon or d.contact.dist.min() > -1e-5:
+            d.qpos[2] -= rng.uniform(1e-4, 1e-3)
+            mujoco.mj_forward(m, d)
+        out.append(d.qpos.copy())
+        mujoco.mj_resetData(m, d)
+    return np.array(out)
+
+
 def tangent(m, q, g):
     """The gradient in qpos as one in the tangent coordinates of mj_integratePos."""
     out = np.zeros(m.nv)
@@ -379,6 +415,7 @@ def main():
     n = p.parse_args().worlds
     import jax.numpy as jnp
     from nablaengine import engines, jax_ffi, soft_adjoint
+    from nablaengine.forest_engine import ccd_coop
     m = mujoco.MjModel.from_xml_string(SCENE)
     engines.prefer_forest(m)
     q, v, u = states(m, n)
@@ -449,6 +486,40 @@ def main():
     for k in (1e9, 0.5):
         g = adj.backward(tape, one, com, gq, gv, hard_rows, substeps=1, collision_grad_clip_wrt_med=k)[0]
         failed |= report(f"boxes k={k:g}", m, q, g, clip_exact(m, q, v, u, wq, wv, k))
+    turned = mujoco.MjModel.from_xml_string(TURNED)
+    tilted = np.tile(turned.qpos0, (n, 1))
+    tilted[:, 3:] += rng.normal(0, 1e-3, (n, 4))
+    tilted[:, 3:] /= np.linalg.norm(tilted[:, 3:], axis=1, keepdims=True)
+    soft = soft_adjoint.softening(**PRECONTACT)
+    for name, m, q in (("boxes apart", m, lifted(m, q)), ("8 contacts", turned, lifted(turned, tilted))):
+        engines.prefer_forest(m)
+        v, u = rng.normal(0, 0.05, (n, m.nv)), np.zeros((n, 0))
+        jax_ffi.init(model=m, foot_pairs=[])
+        com = jnp.zeros((n, jax_ffi._com_words()), jnp.float32)
+        tape = jax_ffi.forward(f(q), f(v), f(0 * v), f(u), one, com, iterations=50, substeps=1, tape=True)[4]
+        wq, wv = rng.normal(size=m.nq), rng.normal(size=m.nv)
+        g = soft_adjoint.SoftAdjoint(m, precontact=True).backward(
+            tape, one, com, f(np.tile(wq, (n, 1))), f(np.tile(wv, (n, 1))), soft, substeps=1, contact_stop_grad=True)[0]
+        failed |= report(name, m, q, g, [Reference(m, *x, PRECONTACT).gradient(wq, wv)[0] for x in zip(q, v, u)])
+    # (a second free body: the box pairs of a model with one take another routine)
+    ball = '<body pos="0 1 0"><freejoint/><geom size="0.1" contype="0"/></body>'
+    m = mujoco.MjModel.from_xml_string(
+        TURNED.replace('<flag nativeccd="disable"/>', "").replace("</worldbody>", ball + "</worldbody>"))
+    engines.prefer_forest(m)
+    jax_ffi.init(model=m, foot_pairs=[])
+    n, com = 1024, jnp.zeros((1024, jax_ffi._com_words()), jnp.float32)
+    q, v, one = f(tumbled(m, n)), f(rng.normal(0, 0.05, (n, m.nv))), jnp.ones(n, jnp.float32)
+    tape = jax_ffi.forward(q, v, 0 * v, f(np.zeros((n, 0))), one, com, iterations=50, substeps=1, tape=True)[4]
+    wq, wv = f(np.tile(rng.normal(size=m.nq), (n, 1))), f(np.tile(rng.normal(size=m.nv), (n, 1)))
+    grads = []
+    for replay in (False, True):
+        ccd_coop.HEAD = "#define DK_CCD_COOP 0\n" * replay + ccd_coop.HEAD
+        g = soft_adjoint.SoftAdjoint(m).backward(tape, one, com, wq, wv, soft_adjoint.softening(), substeps=1,
+                                                 contact_stop_grad=True)
+        grads.append(np.concatenate([np.asarray(x) for x in g[:2]], 1))
+    error = np.linalg.norm(grads[0] - grads[1], axis=1) / np.linalg.norm(grads[1], axis=1)
+    print(f"tumbled box   difference from every contact replayed: median {np.median(error):.1e} max {error.max():.1e}")
+    failed |= np.median(error) > 1e-5 or not error.max() < 1e-2
     return int(failed)
 
 

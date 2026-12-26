@@ -17,7 +17,8 @@ Sections (--sections, default all):
              actuator-level damping / armature / delay, damping polynomials (forest scope: T15), a motor actuator, an ellipsoid pair, a ball
              joint body, the waist roll and pitch welded, a direct damping solref (0.02,
              0) (forest scope: T13, a mixed solref), a box-box pair with fewer native-CCD iterations than MuJoCo's default, contacts disabled,
-             frictionloss disabled with frictionloss, a box-box margin on the G1-class G1 in the forest scope) must raise
+             frictionloss disabled with frictionloss (both also in the forest scope: T16), a box-box margin on the
+             G1-class G1 in the forest scope) must raise
              exactly its own codes (new errors relative to the
              base) in the scope it names, and capability.require and nablaengine.jax_ffi.init(model=...) must reject
              it with UnsupportedModel before anything is built. Supported on purpose (no new error and no new
@@ -416,6 +417,10 @@ def variants():
         dsbl_contact=("contacts disabled (mjDSBL_CONTACT)", dsbl_contact, "engine", {"H24b"}),
         dsbl_frictionloss=("frictionloss disabled with frictionloss 0.1 on one knee", dsbl_frictionloss, "engine",
                            {"H24b"}, frictionloss),
+        dsbl_noop_forest=("the same absent physics disabled (forest scope): supported", dsbl_noop, "forest", set()),
+        dsbl_contact_forest=("contacts disabled (forest scope)", dsbl_contact, "forest", {"T16"}),
+        dsbl_frictionloss_forest=("frictionloss disabled with frictionloss 0.1 on one knee (forest scope)",
+                                  dsbl_frictionloss, "forest", {"T16"}, frictionloss),
     )
 
 

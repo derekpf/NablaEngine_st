@@ -1791,9 +1791,14 @@ _TERRAIN = {}  # (library key, device id) -> the uploaded terrain's arrays, kept
 def set_terrain(terrain, devices=None, cell=1.0):
     """Upload a nablaengine.terrain.Terrain for a terrain build (init(terrain=...)) to the given JAX GPU devices
     (default all); replaces the previous one. cell: the broad-phase grid's cell size in metres."""
+    init()
+    with _LOCK:
+        _upload_terrain(terrain, devices, cell)
+
+
+def _upload_terrain(terrain, devices, cell):
     import jax
     import jax.numpy as jnp
-    init()
     if not _STATE["info"].get("terrain"):
         raise RuntimeError("nablaengine.jax_ffi: set_terrain needs a terrain build: init(terrain=TerrainConfig(...))")
     terrain.check_floors(_STATE["info"]["terrain"].get("floors"))
@@ -2339,13 +2344,9 @@ def _make_step(lib, iterations, substeps, clamp_kv, normal, clamp_soft, grad_dec
         from jax.ad_checkpoint import checkpoint_name
         r = forward(qpos, qvel, warm, ctrl, friction, com, iterations=iterations, substeps=substeps, tape=True,
                     kinematics=kin, contacts=con)
-        if con:
-            ctab = r[4]
-            r = tuple(r[:4]) + tuple(r[5:])
-        outs = tuple(checkpoint_name(x, OUT_NAME) for x in tuple(r[:3]) + tuple(r[5:]))
-        if con:
-            outs = outs[:3] + (ctab,) + outs[3:]
-        res = (checkpoint_name(r[4], TAPE_NAME), friction, com) + (outs[:2] if kin else ()) + ((ctrl,) if soft else ())
+        k = 4 + con  # (the tape, after the contacts)
+        outs = tuple(checkpoint_name(x, OUT_NAME) for x in tuple(r[:3]) + tuple(r[4:k]) + tuple(r[k + 1:]))
+        res = (checkpoint_name(r[k], TAPE_NAME), friction, com) + (outs[:2] if kin else ()) + ((ctrl,) if soft else ())
         return outs, res
 
     cgrad = con and bool(_loaded(lib)["info"].get("contact_grad"))

@@ -200,6 +200,8 @@ PREFIXES = (
     ("plugin_", _f("checked", "H25", "plugin instances (nplugin = 0)")),
     ("bvh_", _f("derived", note="bounding volume hierarchy (MuJoCo's collision acceleration)")),
     ("oct_", _f("irrelevant", note="mesh octrees (SDF collisions: none)")),
+    *((p, _f("consumed", "H14a", "the convex hulls of the mesh collision geoms (g1_engine.mesh)"))
+      for p in ("mesh_vert", "mesh_graph", "mesh_poly")),
     ("mesh_", _f("irrelevant", "H14a", "mesh assets (the collision geoms' types are checked)")),
     ("hfield_", _f("irrelevant", "H14a", "height field assets (the collision geoms' types are checked)")),
     ("skin_", _f("irrelevant", note=VISUAL)), ("tex_", _f("irrelevant", note=VISUAL)),

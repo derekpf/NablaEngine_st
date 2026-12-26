@@ -788,18 +788,10 @@ def step_source(src, terrain, m=None):
         src = _apply(src, STEP_NATIVE_HOOKS, "forward (native)")
     if m is not None and step.has_defer(m):
         src = _apply(src, DEFER_ENGINE_HOOKS, "forward (Hand)")
-    if m is not None and sorted_build(m):
         src = _apply(src, SORT_ELEM_HOOKS, "forward (sort_contacts)")
         if _cfg(terrain).prisms:
             src = _apply(src, SORT_AUX_HOOKS, "forward (sort_contacts, native)")
     return src
-
-
-def sorted_build(m):
-    """Whether the forest build of m sorts its contacts by (pair, slot) after the collision (step.sort_contacts: the
-    split forward's deferred pairs, step.has_defer; the collision mid-phase, midphase.enabled)."""
-    from nablaengine.forest_engine import midphase
-    return step.has_defer(m) or midphase.enabled(m)
 
 
 SORT_ELEM_HOOKS = (
