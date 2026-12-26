@@ -51,15 +51,19 @@ struct PreS {
 #if PRE_CULLED
 __shared__ bool s_face_only[32];  // the lane's pair is a culled one, searched for its face
 #endif
-// collide_pair's sink. A box's corners above its centre are no contacts of it with a plane (MuJoCo's plane-box)
+// collide_pair's sink. Of a box's opposite corners (slot, 7 - slot) the one above its centre is no contact of it with a
+// plane (MuJoCo's plane-box)
 __device__ __forceinline__ bool add_contact(PreS& s, int pair, int slot, float dist, const float* p, const float* fr) {
   const int g1 = PG1(pair), g2 = PG2(pair);
 #if PRE_CULLED
   if (s_face_only[threadIdx.x]) return true;
 #endif
   if (c_gtype[g1] == 0 && c_gtype[g2] == 3) {
-    const float d[3] = {s.gx[g2][0] - s.gx[g1][0], s.gx[g2][1] - s.gx[g1][1], s.gx[g2][2] - s.gx[g1][2]};
-    if (dist > dot3(d, fr)) return true;
+    const float *z = c_gsize + 3 * g2, l[3] = {slot & 1 ? z[0] : -z[0], slot & 2 ? z[1] : -z[1], slot & 4 ? z[2] : -z[2]};
+    float w[3];
+    qrot(s.gq[g2], l, w);
+    const float up = dot3(w, fr);
+    if (up > 0.f || (up == 0.f && slot > 3)) return true;
   }
   const int c = atomicAdd(&s.ncon, 1);
   if (c >= PRE_MAXCON) return false;

@@ -14,7 +14,7 @@ Sections (--sections, default all):
              forest scope: supported), qpos0 != 0, a tendon, a spatial tendon (the
              forest scope: supported; continued onto a jointless body: the body and the path body codes), a muscle on it (forest scope: T12 under implicitfast, supported with Euler and no actfrcrange),
              gravcomp, the CG solver;
-             actuator-level damping / armature / delay, damping polynomials, a motor actuator, an ellipsoid pair, a ball
+             actuator-level damping / armature / delay, damping polynomials (forest scope: T15), a motor actuator, an ellipsoid pair, a ball
              joint body, the waist roll and pitch welded, a direct damping solref (0.02,
              0) (forest scope: T13, a mixed solref), a box-box pair with fewer native-CCD iterations than MuJoCo's default, contacts disabled,
              frictionloss disabled with frictionloss, a box-box margin on the G1-class G1 in the forest scope) must raise
@@ -373,6 +373,11 @@ def variants():
                       {"H11d"}),
         act_delay=("a 10 ms delay on one knee actuator (actuator_delay, history)", act_delay, "engine", {"H11e"}),
         dampingpoly=("a quadratic damping term on one ankle (dof_dampingpoly)", dampingpoly, "engine", {"H22"}),
+        act_damping_forest=("actuator damping 0.5 on the knee actuators (forest scope)", act_damping, "forest", {"T15"}),
+        act_armature_forest=("actuator armature 0.05 on the knee actuators (forest scope)", act_armature, "forest",
+                             {"T15"}),
+        act_delay_forest=("a 10 ms delay on one knee actuator (forest scope)", act_delay, "forest", {"T15"}),
+        dampingpoly_forest=("a quadratic damping term on one ankle (forest scope)", dampingpoly, "forest", {"T15"}),
         motor=("one motor actuator (no position bias)", motor, "engine", {"H11a"}),
         velocity=("one velocity servo (gain kv, bias -kv qdot): the forest engine's", velocity, "engine",
                   {"H11a", "H11v"}),

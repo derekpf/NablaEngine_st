@@ -1210,6 +1210,7 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
         if ter is not None:
             src += (f'extern "C" int {pfx}_set_terrain(int dev, const void* p) {{\n'
                     f'  int old = 0;\n  cudaGetDevice(&old);\n  cudaError_t e = cudaSetDevice(dev);\n'
+                    f'  if (e == cudaSuccess) e = cudaDeviceSynchronize();  // (the kernels that read the last one)\n'
                     f'  if (e == cudaSuccess) e = cudaMemcpyToSymbol(g_ter, p, sizeof(TerrainPtrs));\n'
                     + (f'  if (e == cudaSuccess) e = cudaMemcpyToSymbol(g_tmat, (const void* const*)p + 8, '
                        f'sizeof(const float*));  // (TerrainConfig.terrain_material: the elements\' materials)\n'
@@ -2043,14 +2044,13 @@ def kinematics_backward(qpos, qvel, com, g_qpos_n, g_xpos, g_xquat, g_cvel, g_su
     return tuple(jax.ffi.ffi_call(_STATE["targets"]["kin_bwd"], outs)(qpos, qvel, com, *gk))
 
 
-@functools.lru_cache(maxsize=1)
-def _kinematics_fn():
+@functools.lru_cache(maxsize=None)
+def _kinematics_fn(lib):
     import jax
     import jax.numpy as jnp
     from jax.ad_checkpoint import checkpoint_name
 
-    @jax.custom_vjp
-    def kin(qpos, qvel, com):
+    def kin_fn(qpos, qvel, com):
         return kinematics_forward(qpos, qvel, com)
 
     def kin_fwd(qpos, qvel, com):
@@ -2062,7 +2062,8 @@ def _kinematics_fn():
         g_q, g_v = kinematics_backward(qpos, qvel, com, *cot)
         return g_q, g_v, jnp.zeros_like(com)
 
-    kin.defvjp(kin_fwd, kin_bwd)
+    kin = jax.custom_vjp(_bound(lib, kin_fn))
+    kin.defvjp(_bound(lib, kin_fwd), _bound(lib, kin_bwd))
     return kin
 
 
@@ -2073,7 +2074,7 @@ def kinematics(qpos, qvel, com):
     (dk_kin_bwd) returns the cotangents of qpos (through the quaternion's normalization: its radial part removed) and
     qvel, zeros for com. The same kernels as step(..., kinematics=True): kinematics(q', v', com) of a step's output is
     bitwise its kinematics outputs. Any B, float32; see the module docstring."""
-    return _kinematics_fn()(qpos, qvel, com)
+    return _kinematics_fn(init()["key"])(qpos, qvel, com)
 
 
 def _soft(clamp_kv, clamp_soft):
@@ -2287,7 +2288,7 @@ def _make_step_act(lib, iterations, substeps, clamp_kv, normal, grad_decay, con=
         from jax.ad_checkpoint import checkpoint_name
         r = forward(qpos, qvel, warm, ctrl, friction, com, iterations=iterations, substeps=substeps, tape=True,
                     contacts=con, act=act)
-        outs = tuple(checkpoint_name(x, OUT_NAME) for x in r[:4]) + ((r[5],) if con else ())
+        outs = tuple(checkpoint_name(x, OUT_NAME) for x in tuple(r[:4]) + ((r[5],) if con else ()))
         return outs, (checkpoint_name(r[-1], TAPE_NAME), friction, com, act)
 
     def step_bwd(res, cot):

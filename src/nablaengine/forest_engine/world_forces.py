@@ -10,7 +10,8 @@ def active(params):
 
 
 def body_ids(m, params):
-    """The model ids of PhysicsParams.xfrc_bodies (ValueError where one is not a moving body)."""
+    """The model ids of PhysicsParams.xfrc_bodies (ValueError where one is not a moving body, or a repeated one's
+    wrenches are not in a row)."""
     import mujoco
     out = []
     for b in params.xfrc_bodies:
@@ -18,8 +19,8 @@ def body_ids(m, params):
         if not 1 <= bid < m.nbody:
             raise ValueError(f"PhysicsParams xfrc_bodies: {b!r} is not a moving body of the model")
         out.append(int(bid))
-    if len(set(out)) != len(out):
-        raise ValueError(f"PhysicsParams xfrc_bodies {params.xfrc_bodies}: a body more than once")
+    if sum(a != b for a, b in zip(out, out[1:])) + bool(out) != len(set(out)):
+        raise ValueError(f"PhysicsParams xfrc_bodies {params.xfrc_bodies}: the wrenches of a body in a row")
     return out
 
 
@@ -44,23 +45,27 @@ def defines(m, params):
     gr = lay["gravity"][0] if "gravity" in lay else -1
     xo = lay["xfrc"][0] if "xfrc" in lay else -1
     ids = body_ids(m, params) if "xfrc" in lay else []
-    slot = "".join(f"(b) == {b} ? {k} : " for k, b in enumerate(ids)) + "-1"
+    slot = "".join(f"(b) == {b} ? {ids.index(b)} : " for b in dict.fromkeys(ids)) + "-1"
+    count = "".join(f"(b) == {b} ? {ids.count(b)} : " for b in dict.fromkeys(ids) if ids.count(b) > 1) + "1"
     return (f"#define PW_GRAV {gr}  // the world's gravity in its parameters (forest_engine.world_forces)\n"
             f"#define PW_XFRC {xo}  // the external wrenches (forest_engine.world_forces)\n"
-            f"#define XFRC_SLOT(b) ({slot})  // body -> its wrench's slot, -1 none\n")
+            f"#define XFRC_SLOT(b) ({slot})  // body -> its first wrench's slot, -1 none\n"
+            f"#define XFRC_COUNT(b) ({count})  // the wrenches of a body with a slot\n")
 
 
 XFRC_DEVICE = r"""
-// world_forces: the external wrench of body b (its xfrc slot; none: unchanged) on the body's RNE force about its origin:
-// F -= f, N -= t + (R p) x f (f, t world frame, p body frame)
+// world_forces: the external wrenches of body b (its xfrc slots; none: unchanged) on the body's RNE force about its
+// origin: F -= f, N -= t + (R p) x f (f, t world frame, p body frame)
 __device__ __forceinline__ void xfrc_apply(const float* pw, int b, const float* Q, float* F, float* N) {
   const int k = XFRC_SLOT(b);
   if (k < 0) return;
-  const float* x = pw + (PW_XFRC >= 0 ? PW_XFRC : 0) + 9 * k;
-  float e[3], u[3];
-  qrot(Q, x + 6, e);
-  cross(e, x, u);
-  for (int i = 0; i < 3; i++) { F[i] -= x[i]; N[i] -= x[3 + i] + u[i]; }
+  for (int j = 0; j < XFRC_COUNT(b); j++) {
+    const float* x = pw + (PW_XFRC >= 0 ? PW_XFRC : 0) + 9 * (k + j);
+    float e[3], u[3];
+    qrot(Q, x + 6, e);
+    cross(e, x, u);
+    for (int i = 0; i < 3; i++) { F[i] -= x[i]; N[i] -= x[3 + i] + u[i]; }
+  }
 }
 """
 SUBSTEP_ANCHOR = "template <int PHASE = 0, class S>\n__device__ void substep_pre(S& s, const float* ctrl, int lane, float* rec) {\n"
@@ -85,9 +90,9 @@ ADJ_BLOCK = r"""  __syncwarp();
 #endif
 #if PW_XFRC >= 0
       const int k = XFRC_SLOT(b);
-      if (k >= 0) {
-        const float* x = s.pw + (PW_XFRC >= 0 ? PW_XFRC : 0) + 9 * k;
-        float* gx = s.gpw + (PW_XFRC >= 0 ? PW_XFRC : 0) + 9 * k;
+      for (int j = 0; k >= 0 && j < XFRC_COUNT(b); j++) {
+        const float* x = s.pw + (PW_XFRC >= 0 ? PW_XFRC : 0) + 9 * (k + j);
+        float* gx = s.gpw + (PW_XFRC >= 0 ? PW_XFRC : 0) + 9 * (k + j);
         const float *Wl = s.Wl[b], *Vl = s.Vl[b];
         float e[3], u[3], fw[3];
         qrot(s.Q[b], x + 6, e);

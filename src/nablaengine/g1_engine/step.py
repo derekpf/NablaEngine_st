@@ -47,6 +47,7 @@ _WIDE_ROWS_HOOKS = (
      "      unsigned hd = (unsigned)ncon | (unsigned)min(s.nefc, 255) << 8 | (unsigned)(s.nefc_dof - NFLOSS) << 16\n"),
     ("      __stcs(rec + OFF_RESERVED, 0.f);\n",
      "      __stcs(rec + OFF_RESERVED, __uint_as_float((unsigned)s.nefc));  // (the header's row count saturates)\n"),
+    ("  const int nefc = uniform_int(s.nefc, 8);\n", "  const int nefc = uniform_int(s.nefc, 10);\n"),
 )
 _WIDE_PAIRS_HOOKS = (
     ("  if (rec)  // tape: the contact table in contact (= row) order, two 16-bit entries pair | slot << 9 per word\n"
@@ -3343,7 +3344,8 @@ __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, cons
   else if (type == HF_FACE) corner(low, -1);
   else edges(ip, ib, low);
   if (!hf_box_touches(P, F, A, sz, n, best, q, support)) {
-    // a face or edge of the box parallel to one of the prism's: their other points are as deep; take one on both
+    // a face or edge of the box parallel to one of the prism's: their other points are as deep; take one on both (the
+    // normal stays that of the feature found first, which the gradient follows)
     const int type0 = type, ip0 = ip, ib0 = ib;
     bool found = false;
     for (int stage = 0; stage < 3 && !found; stage++) {
@@ -3362,8 +3364,8 @@ __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, cons
         for (int p = 0; p < 6 && !found; p++) { ip = p; vertex(p); found = hf_box_touches(P, F, A, sz, n, best, q, support); }
       }
     }
+    type = type0; ip = ip0; ib = ib0;
     if (!found) {  // (rounding)
-      type = type0; ip = ip0; ib = ib0;
       if (type == HF_BOX) vertex(ip);
       else if (type == HF_FACE) corner(low, -1);
       else edges(ip, ib, low);
@@ -3373,7 +3375,7 @@ __device__ bool hf_prism_box(const float (*v)[3], float zb, const float* c, cons
     for (int k = 0; k < 3; k++) { o->e1[k] = RSUB(P[ev[ip][1]][k], P[ev[ip][0]][k]); o->e2[k] = A[ib][k]; }
   o->dist = -best; o->t = 0.f; o->type = type;
   for (int k = 0; k < 3; k++) {
-    o->n[k] = n[k]; o->q[k] = RADD(type == HF_BOX ? P[ip][k] : q[k], c[k]);
+    o->n[k] = n[k]; o->q[k] = RADD(type == HF_BOX ? RFMA(best, n[k], q[k]) : q[k], c[k]);
     o->pos[k] = RFMA(RMUL(0.5f, best), n[k], RADD(q[k], c[k]));
   }
   return true;

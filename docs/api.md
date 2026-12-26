@@ -379,6 +379,7 @@ Notes per field:
 - **`gravity`, `xfrc`**: `PhysicsParams(("gravity", "xfrc"), xfrc_bodies=("torso_link", "box"))`. Gravity replaces
   `opt.gravity` (an accelerating support is equivalent to gravity g - a). Each `xfrc` body takes f and t in the world
   frame and the force point p in the body frame, applied each substep as `mj_applyFT`; `defaults` puts p at the COM.
+  A body named several times in a row takes that many wrenches (e.g. one per source body fused into it).
   Exact gradients for all values. Measured VJP median relative error (an internal G1 + box scene): wrenches 4.2e-6,
   gravity 4.6e-5. `scripts/forest/xfrc_gravity_check.py` runs on `scripts/forest/models/g1box.xml`.
 - **`body_inertial`**: `PhysicsParams(..., inertial_bodies=(...))`, per body mass, moments and COM offset added to

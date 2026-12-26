@@ -416,6 +416,9 @@ def check(m, foot_pairs=None, com_body=COM_BODY, scope="engine"):
 
 FOREST_TYPES = {0, 1, 2, 3, 5, 6, 7}
 FOREST_CONDIM = {1, 3, 4}
+# the fields of kind default (nablaengine.model.fields) that the forest engine has no code for
+FOREST_DEFAULT = ("actuator_armature", "actuator_damping", "actuator_dampingpoly", "actuator_delay", "dof_dampingpoly",
+                  "geom_adhesion", "geom_surfacevel", "jnt_stiffnesspoly")
 
 
 def check_forest(m, foot_pairs=None, com_body=None):
@@ -562,6 +565,14 @@ def check_forest(m, foot_pairs=None, com_body=None):
     medium = dict(density=float(m.opt.density), viscosity=float(m.opt.viscosity), wind=[float(x) for x in m.opt.wind])
     add("H22", m.opt.density == 0 and m.opt.viscosity == 0 and not np.any(m.opt.wind),
         "no fluid forces (opt density, viscosity, wind 0)", medium)
+    defaults = F.default_rows()
+    off = {f: bad for f in FOREST_DEFAULT if (bad := F.non_default(m, f, defaults))}
+    for f in ("tendon_stiffnesspoly", "tendon_dampingpoly"):
+        if np.any(getattr(m, f)):
+            off[f] = np.flatnonzero(getattr(m, f).any(1)).tolist()
+    add("T15", not off,
+        "no surface velocity or adhesion of geoms, no delay, damping or armature of actuators (put them on the joint), "
+        "no higher-order springs or dampers", {f: rows[:8] for f, rows in off.items()})
     add("T8", int(m.opt.integrator) in (int(mujoco.mjtIntegrator.mjINT_IMPLICITFAST),
                                         int(mujoco.mjtIntegrator.mjINT_EULER)),
         "implicitfast or Euler integrator", mujoco.mjtIntegrator(int(m.opt.integrator)).name)

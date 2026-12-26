@@ -78,8 +78,9 @@ terrain object slots, parameters) after the COM offset.
 | BAM servo model | yes | yes, without deferred (mesh) pairs, at most 64 dofs |
 | Per-world `foot_torsional` / `object_size`, `gravity`, `xfrc`, `actuator_kp` / `actuator_kv` | `foot_torsional` only | all but `foot_torsional` |
 
-Neither engine takes ball joints, more than 128 bodies or dofs, condim 6 (rolling friction), or height fields as contact
-pair geoms. For condim 6, `envs.convert.to_engine(condim6_to=3)` converts the pairs to condim 3 explicitly (with a
+Neither engine takes ball joints, more than 128 bodies or dofs, condim 6 (rolling friction), surface velocities or
+adhesion of geoms, delay, damping or armature of actuators, higher-order springs or dampers (T15), or height fields as
+contact pair geoms. For condim 6, `envs.convert.to_engine(condim6_to=3)` converts the pairs to condim 3 explicitly (with a
 warning). Height fields go through a terrain build ([terrain.md](terrain.md)), or
 `envs.convert.to_engine(drop_types=(mjGEOM_HFIELD,))` drops their pairs where they are decoration. `to_engine` freezes
 mocap bodies at their model pose.

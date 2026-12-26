@@ -57,8 +57,6 @@ class PhysicsParams:
             if not xb or not all(isinstance(x, (str, int)) and not isinstance(x, bool) for x in xb):
                 raise ValueError(f"PhysicsParams xfrc: xfrc_bodies={self.xfrc_bodies!r} must name one or more bodies "
                                  "(names or model ids)")
-            if len(set(xb)) != len(xb):
-                raise ValueError(f"PhysicsParams xfrc_bodies={xb}: a body more than once")
         elif xb:
             raise ValueError("PhysicsParams xfrc_bodies belongs to the xfrc field")
         object.__setattr__(self, "xfrc_bodies", xb)

@@ -352,8 +352,8 @@ class Terrain:
             out.append([b[0] - ext[0], b[1] - ext[1], b[0] + ext[0], b[1] + ext[1]])
         for h in self.hf_head:
             R, sz = h[3:12].reshape(3, 3), h[12:16]
-            ext = np.abs(R[:2, :2]) @ sz[:2]
-            out.append([h[0] - ext[0], h[1] - ext[1], h[0] + ext[0], h[1] + ext[1]])
+            ext, up = np.abs(R[:2, :2]) @ sz[:2], R[:2, 2:] * [-sz[3], sz[2]]  # (its heights: -sz[3] to sz[2])
+            out.append([*(h[:2] - ext + up.min(1)), *(h[:2] + ext + up.max(1))])
         return np.asarray(out, np.float64).reshape(-1, 4)
 
     def check_floors(self, floors):

@@ -79,6 +79,16 @@ __device__ __forceinline__ float soft_tau_slope(float u) {
 __device__ __forceinline__ float soft_scale(float k, float imp, float width) {
   return fmaxf(k * imp * fmaxf(width, SOFT_EPS), SOFT_EPS);
 }
+// a limit row's force and slope K = -df/dy at y: softened over the band tau, else the hard row's (on: its zone's bit)
+__device__ __forceinline__ void soft_limit(float y, float D, float tau, bool on, float* f, float* K) {
+  const bool soft = tau > SOFT_EPS;
+  *K = soft ? D * soft_step(-y / tau) : on ? D : 0.f;
+  *f = soft ? D * tau * soft_relu(-y / tau) : -*K * y;
+}
+// a friction loss row's slope at x = -y, edge = loss / D
+__device__ __forceinline__ float soft_floss(float x, float D, float edge, float tau, bool on) {
+  return tau > SOFT_EPS ? D * (1.f - soft_step((x - edge) / tau) - soft_step((-x - edge) / tau)) : on ? D : 0.f;
+}
 #if NV <= 32  // the softened Hessian's solve (one call: chol_solve_reg's unrolled code does not pay)
 #define SOFT_CHOL chol_solve_small
 #else
@@ -92,7 +102,6 @@ FIELDS = r"""
   float gsoft[SOFT_PARAMS];  // the cotangents of sf's parameters, summed over the substeps
   const float* pre;  // the substep's precontact table (forest_engine.precontact), its count
   int npre;
-  float flk[NV], lmk[NV], lmf[NV];  // the friction loss rows' slope, the limit rows' slope and -force, per dof
   float gx[NGEOMC][3], gq[NGEOMC][4];  // the collision geoms' poses (soft_replay)
   alignas(16) float scb[CHOL_CB];  // SOFT_CHOL's scratch
 """ + grad_clip.FIELD
@@ -448,12 +457,12 @@ __device__ __forceinline__ void soft_block(const Adj& s, int pair, const float* 
 }
 
 // s.L holds the factor of the hard Hessian on entry and the softened Hessian on return; false: no row can be softened, it
-// still holds the factor. s.flk, s.lmk, s.lmf: the dof rows' slopes and forces for adj_limits
+// still holds the factor
 __device__ __noinline__ bool adj_soft_hessian(Adj& s, const SoftReplay* geo, int lane) {
   LANE_BOUND(lane);
   const unsigned below = (1u << lane) - 1u;
-  const bool soft = UNIFORM(s.sf.slip > 0.f || s.sf.lift > 0.f || s.sf.limit > 0.f || s.sf.floss > 0.f || s.npre > 0);
-  for (int i = soft ? NV - 1 : -1; i >= 0; i--) {  // H = L L' in place: row i from the rows <= i of L
+  if (!UNIFORM(s.sf.slip > 0.f || s.sf.lift > 0.f || s.sf.limit > 0.f || s.sf.floss > 0.f || s.npre > 0)) return false;
+  for (int i = NV - 1; i >= 0; i--) {  // H = L L' in place: row i from the rows <= i of L
     float h[SOFT_NH];
     for (int t = 0; t < SOFT_NH; t++) {
       const int j = lane + 32 * t;
@@ -478,18 +487,17 @@ __device__ __noinline__ bool adj_soft_hessian(Adj& s, const SoftReplay* geo, int
 @LIMIT_ROW@
       const float pos = fminf(dmin, dmax), sg = dmin < dmax ? 1.f : -1.f;
       float r6[6];
-      adj_row_impedance(c_jsolref, c_jsolimp, pos, c_dinvw[i], r6);
+      adj_row_impedance(@LIMIT_SOL@, pos, c_dinvw[i], r6);
       const float D = r6[4], y = sg * s.a[i] + r6[0] * r6[2] * pos + r6[1] * (sg * s.v[i]);
-      const float hard = (s.zone[r >> 5] >> (r & 31)) & 1u ? D : 0.f;
-      const float tau = s.sf.limit * soft_scale(r6[0], r6[2], c_jsolimp[2]);
-      s.lmk[i] = tau > SOFT_EPS ? D * soft_step(-y / tau) : hard;
-      s.lmf[i] = tau > SOFT_EPS ? -D * tau * soft_relu(-y / tau) : hard * y;
-      s.L[TRI(i, i)] += s.lmk[i] - hard;
+      const float tau = s.sf.limit * soft_scale(r6[0], r6[2], (@LIMIT_IMP@)[2]);
+      const bool act = (s.zone[r >> 5] >> (r & 31)) & 1u;
+      float f, K;
+      soft_limit(y, D, tau, act, &f, &K);
+      s.L[TRI(i, i)] += K - (act ? D : 0.f);
     }
     nl += __popc(bal);
   }
   __syncwarp();
-  if (!soft) return false;
   // the contacts, with adj_contacts' rows and selection
   const int ncon = uniform_int(s.hdr & 255, 8), ntot = ncon + uniform_int(s.npre, 8);
   const int nlim = ((unsigned)s.hdr >> 18) & 63;
@@ -614,39 +622,44 @@ FLOSS_HESSIAN = r"""  int nf = 0;
     if (on) {
       const int r = nf + __popc(bal & below);
       float r6[6];
-      adj_row_impedance(c_dsolref, c_dsolimp, 0.f, c_dinvw[i], r6);
-      const float D = r6[4], x = -(s.a[i] + r6[1] * s.v[i]), edge = c_floss[i] / D, tau = s.sf.floss * edge;
-      const float hard = (s.zone[r >> 5] >> (r & 31)) & 1u ? D : 0.f;
-      s.flk[i] = tau > SOFT_EPS ? D * (1.f - soft_step((x - edge) / tau) - soft_step((-x - edge) / tau)) : hard;
-      s.L[TRI(i, i)] += s.flk[i] - hard;
+      adj_row_impedance(@FLOSS_SOL@, 0.f, c_dinvw[i], r6);
+      const float D = r6[4], x = -(s.a[i] + r6[1] * s.v[i]), edge = c_floss[i] / D;
+      const bool act = (s.zone[r >> 5] >> (r & 31)) & 1u;
+      s.L[TRI(i, i)] += soft_floss(x, D, edge, s.sf.floss * edge, act) - (act ? D : 0.f);
     }
     nf += __popc(bal);
   }"""
-FLOSS = ("""      const int r = nf + __popc(bal & below);
-      if ((s.zone[r >> 5] >> (r & 31)) & 1u) {
-        float ri[6];
-        adj_row_impedance(c_dsolref, c_dsolimp, 0.f, c_dinvw[i], ri);
-        s.Pv[i] += ri[4] * ri[1] * s.lam[i];
-      }
-""", """      float ri[6];
-      adj_row_impedance(c_dsolref, c_dsolimp, 0.f, c_dinvw[i], ri);
-      s.Pv[i] += s.flk[i] * ri[1] * s.lam[i];  // (soft_adjoint: the slope for D on the zone)
+# adj_limits' own text of a friction loss row and of a limit row, with their solref and solimp
+FLOSS = r"""      if \(\(s\.zone\[r >> 5\] >> \(r & 31\)\) & 1u\) \{
+        float ri\[6\];
+        adj_row_impedance\((c_dsolref.*), 0\.f, c_dinvw\[i\], ri\);.*
+        s\.Pv\[i\] \+= ri\[4\] \* ri\[1\] \* s\.lam\[i\];
+      \}
+"""
+FLOSS_NEW = """      float ri[6];
+      adj_row_impedance(@FLOSS_SOL@, 0.f, c_dinvw[i], ri);
+      const bool act = (s.zone[r >> 5] >> (r & 31)) & 1u;
       const float x = -(s.a[i] + ri[1] * s.v[i]), edge = c_floss[i] / ri[4], tau = s.sf.floss * edge;
+      s.Pv[i] += soft_floss(x, ri[4], edge, tau, act) * ri[1] * s.lam[i];  // (soft_adjoint: the slope for D on the zone)
       if (s.sf.grad && tau > SOFT_EPS)
         gfloss += s.lam[i] * c_floss[i] * (soft_tau_slope((-x - edge) / tau) - soft_tau_slope((x - edge) / tau));
-""")
+"""
+LIMIT_SOL = r"^      adj_row_impedance\((c_jsolref[^,]*), (c_jsolimp[^,]*), pos, c_dinvw\[i\], ri\);"
 LIMIT = ("""      if (act) {
         limit_row_vjp(sg, pos, s.a[i], s.v[i], s.lam[i], k, b, imp, dimp, D, dD, &pq, &pv);
         s.Pq[i] += pq;
         s.Pv[i] += pv;
       }
-""", """      pq = s.lam[i] * (s.lmf[i] * (dD / D) + s.lmk[i] * (k * (imp + dimp * pos)));  // (soft_adjoint: limit_row_vjp
-      pv = s.lmk[i] * b * s.lam[i];                                                 // with the row's force and slope)
+""", """      // (soft_adjoint: limit_row_vjp with the row's force and slope)
+      const float unit = soft_scale(k, imp, (@LIMIT_IMP@)[2]), tau = s.sf.limit * unit;
+      const float y = sg * s.a[i] + k * imp * pos + b * (sg * s.v[i]);
+      float f, K;
+      soft_limit(y, D, tau, act, &f, &K);
+      pq = s.lam[i] * (K * (k * (imp + dimp * pos)) - f * (dD / D));
+      pv = K * b * s.lam[i];
       s.Pq[i] += pq;
       s.Pv[i] += pv;
-      const float unit = soft_scale(k, imp, c_jsolimp[2]), tau = s.sf.limit * unit;
-      if (s.sf.grad && tau > SOFT_EPS)
-        glimit += sg * s.lam[i] * D * unit * soft_tau_slope(-(sg * s.a[i] + k * imp * pos + b * (sg * s.v[i])) / tau);
+      if (s.sf.grad && tau > SOFT_EPS) glimit += sg * s.lam[i] * D * unit * soft_tau_slope(-y / tau);
 """)
 LIMIT_SUMS = (
     ("  const unsigned below = (1u << lane) - 1u;\n",
@@ -810,7 +823,13 @@ def apply(unit, maxcon, faces=0):
     one = _function(unit, "float adj_contact_one(Adj& s, int c, int pair")
     new_one, replay, members = _share_replay(one, faces)
     substep = _function(unit, "void adj_substep(Adj& s, const float* rec")
-    floss = FLOSS[0] in unit
+    ref, imp = _find(LIMIT_SOL, limits, "adj_limits' solref and solimp")
+    sol = {"@LIMIT_SOL@": f"{ref}, {imp}", "@LIMIT_IMP@": imp}
+    new_limits = _edit(limits, (*LIMIT_SUMS, LIMIT))
+    floss = "c_floss[i] > 0.f" in limits
+    if floss:
+        sol["@FLOSS_SOL@"] = _find(FLOSS, limits, "adj_limits' friction loss row")
+        new_limits = re.sub(FLOSS, lambda _: FLOSS_NEW, new_limits)
     words = (f"#define SOFT_MAXPRE {maxcon}\n#define SOFT_HEAD_WORDS {HEAD_WORDS}\n#define SOFT_ROW_WORDS {ROW_WORDS}\n"
              f"#define SOFT_TABLE_WORDS {table_words(maxcon, faces)}\n#define SOFT_FACE_WORDS {FACE_WORDS}\n"
              f"#define SOFT_FACES {table_words(maxcon) if faces else 0}  // the EPA faces' offset (0: none)\n")
@@ -818,6 +837,8 @@ def apply(unit, maxcon, faces=0):
               .replace("@USE@", use).replace("@REPLAY@", replay))
     hessian = (HESSIAN.replace("@FLOSS@", FLOSS_HESSIAN if floss else "").replace("@LIMIT_ROW@", limit_row)
                .replace("@ROW0@", row0).replace("@USE@", use))
+    for key, expr in sol.items():
+        hessian, new_limits = hessian.replace(key, expr), new_limits.replace(key, expr)
     new_substep = substep
     for a, b in SUBSTEP:
         if a not in substep:
@@ -827,13 +848,13 @@ def apply(unit, maxcon, faces=0):
     for old, new in (
             (contacts, _edit(contacts, ((poses, ""), (call, call[:-1] + ", geo[c >> 5])"),
                                         (used, used.replace("zone", "soft_used(cw)")), *CONTACT_LOOP))),
-            (limits, _edit(limits, LIMIT_SUMS)), (one, new_one), (substep, new_substep)):
+            (limits, new_limits), (one, new_one), (substep, new_substep)):
         unit = _rep(unit, old, new)
     unit = _edit(unit, (
         (STRUCT_ANCHOR, f"#define SOFT_PARAMS {PARAMS}\n" + STRUCT + STRUCT_ANCHOR),
         (_find(_UNION_POSES, unit, "Adj's geom poses"), ""),
         (end, end[:-len("};")] + FIELDS.lstrip("\n") + "};"),
-        (DEVICE_ANCHOR, words + grad_clip.DEVICE + DEVICE + shared + DEVICE_ANCHOR), DECL, SOLVES_SIG, SOLVE, LIMIT,
+        (DEVICE_ANCHOR, words + grad_clip.DEVICE + DEVICE + shared + DEVICE_ANCHOR), DECL, SOLVES_SIG, SOLVE,
         PSI, STOP_GRAD, PRIMITIVE, (HESSIAN_ANCHOR, hessian + HESSIAN_ANCHOR), KERNEL_SIG, KERNEL_INIT, KERNEL_LOOP,
-        KERNEL_STEP, KERNEL_END, *UNIT, *((FLOSS,) if floss else ())))
+        KERNEL_STEP, KERNEL_END, *UNIT))
     return unit + grad_clip.KERNELS

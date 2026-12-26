@@ -492,8 +492,8 @@ __device__ __forceinline__ void hf_core_vjp(const HfCon& con, const float* hh, i
   bool edge = con.type >= HF_EDGE, slides = gt == 2 && con.t > 0.f && con.t < 1.f;
   float e1[3], qb[3] = {0.f, 0.f, 0.f};
   if (edge) hf_mv3(hh + 3, con.e1, e1);
-#if DK_ADJ_NORMAL  // (0: the exact gradient, unbounded there)
-  if (edge && slides) {
+#if DK_ADJ_NORMAL  // (0: the exact gradient, unbounded there; a core inside the prism has nu <= 0)
+  if (edge && slides && nu > 0.f) {
     float u[3];
     cross(e1, axis, u);
     if (dot3(u, u) < HF_PARALLEL * dot3(e1, e1)) edge = slides = false;

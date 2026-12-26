@@ -75,6 +75,35 @@ def _fmt(v):
     return " ".join(repr(float(x)) for x in v)
 
 
+def _hoist_from_frames(root, m0):
+    """Takes the bodies and joints in <frame> elements out of them, with their poses in the parent body (m0's)."""
+    parents = {c: p for p in root.iter() for c in p}
+    for frame in reversed([el for el in root.iter("frame") if parents[el].tag != "default"]):  # (the inner ones first)
+        parent = parents[frame]
+        at = list(parent).index(frame)
+        moved = [el for el in frame if el.tag in ("body", "joint", "freejoint")]
+        for k, el in enumerate(moved):
+            frame.remove(el)
+            parent.insert(at + 1 + k, el)
+            parents[el] = parent
+            if el.tag != "body":
+                j = mujoco.mj_name2id(m0, mujoco.mjtObj.mjOBJ_JOINT, el.get("name"))
+                if el.tag == "joint" and int(m0.jnt_type[j]) != J.mjJNT_FREE:
+                    el.set("pos", _fmt(m0.jnt_pos[j]))
+                    el.set("axis", _fmt(m0.jnt_axis[j]))
+                    if frame.get("childclass") and not el.get("class"):
+                        el.set("class", frame.get("childclass"))
+                continue
+            b = mujoco.mj_name2id(m0, mujoco.mjtObj.mjOBJ_BODY, el.get("name"))
+            for a in _FRAME:
+                el.attrib.pop(a, None)
+            el.set("pos", _fmt(m0.body_pos[b]))
+            el.set("quat", _fmt(m0.body_quat[b]))
+            if frame.get("childclass") and not el.get("childclass"):
+                el.set("childclass", frame.get("childclass"))
+    return root
+
+
 def _shift_contents(body, c):
     for el in body:
         if el.tag not in ("geom", "site", "inertial", "camera", "light", "frame", "body"):
@@ -316,7 +345,8 @@ def to_engine(xml, assets=None, keep=(), drop_types=(), cone="source", invweight
         keep_i = [i for i, pr in enumerate(pairs) if pr not in dropped]
         pairs, params = [pairs[i] for i in keep_i], [params[i] for i in keep_i]
 
-    root = _zero_refs(_split_bodies(_connect_sites(copy.deepcopy(root), m0, notes0 := []), m0), m0)
+    root = _hoist_from_frames(copy.deepcopy(root), m0)
+    root = _zero_refs(_split_bodies(_connect_sites(root, m0, notes0 := []), m0), m0)
     comp = root.find("compiler")
     if comp is not None and comp.get("inertiafromgeom") == "true":
         assert next(root.iter("inertial"), None) is None or all(
@@ -400,15 +430,18 @@ def to_engine(xml, assets=None, keep=(), drop_types=(), cone="source", invweight
         o.gravity = [0.0, 0.0, 0.0]
     if dis & D.mjDSBL_SPRING:
         for j in list(spec.joints) + list(spec.tendons):
-            j.stiffness = 0.0
+            j.stiffness[:] = 0.0
     if dis & D.mjDSBL_DAMPER:
         for j in list(spec.joints) + list(spec.tendons):
-            j.damping = 0.0
+            j.damping[:] = 0.0
     if dis & D.mjDSBL_CONSTRAINT or dis & D.mjDSBL_EQUALITY:
         for e in list(spec.equalities):
             spec.delete(e)
+    if dis & D.mjDSBL_CLAMPCTRL:
+        for a in spec.actuators:
+            a.ctrllimited = mujoco.mjtLimited.mjLIMITED_FALSE
     folded = (D.mjDSBL_CONTACT | D.mjDSBL_CONSTRAINT | D.mjDSBL_GRAVITY | D.mjDSBL_LIMIT | D.mjDSBL_FRICTIONLOSS
-              | D.mjDSBL_SPRING | D.mjDSBL_DAMPER | D.mjDSBL_EQUALITY)
+              | D.mjDSBL_SPRING | D.mjDSBL_DAMPER | D.mjDSBL_EQUALITY | D.mjDSBL_CLAMPCTRL)
     o.disableflags = dis & ~int(folded)
     o.enableflags = int(o.enableflags) & ~int(mujoco.mjtEnableBit.mjENBL_ENERGY)
     I = mujoco.mjtIntegrator

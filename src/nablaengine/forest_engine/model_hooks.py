@@ -1,15 +1,5 @@
-"""Edits of the kernels' text for models outside the G1's structure (nv < 32, more than 3 children per body)."""
+"""Edits of the kernels' text for models outside the G1's structure (nv < 32)."""
 
-ENGINE_CHILD = (
-    ("DKC int c_parent[NB], c_depth[NB], c_qadr[NB], c_dadr[NB], c_nchild[NB], c_child[NB * 3], c_nanc[NB],",
-     "DKC int c_parent[NB], c_depth[NB], c_qadr[NB], c_dadr[NB], c_nchild[NB], c_child[NB * NCH], c_nanc[NB],", 1),
-    ("c_child[3 * b + i]", "c_child[NCH * b + i]", 3),
-)
-KIN_CHILD = (
-    ("  for (int i = 0; i < 3; i++) ch[i] = i < n ? c_child[3 * b + i] : 0;",
-     "  for (int i = 0; i < NCH; i++) ch[i] = i < n ? c_child[NCH * b + i] : 0;", 1),
-    ("  int ch[3];", "  int ch[NCH];", 2),
-)
 ENGINE_SMALL_NV = (
     ("  const int r0 = lane, r1 = lane + 32;\n  const bool has1 = r1 < NV;",
      "  const int r0 = min(lane, NV - 1), r1 = lane + 32;  // lanes >= NV repeat row NV - 1 (model_hooks)\n"
@@ -652,8 +642,11 @@ def apply(src, m, part="engine", damped=False):
     dof_damping: world_params.damped)."""
     hooks = ()
     if part == "kinematics":
-        from nablaengine.forest_engine import nb64, nb128
+        from nablaengine.forest_engine import nb64, nb128, source
+        from nablaengine.g1_engine.model_hooks import KIN_CHILD
         src = nb128.apply(nb64.apply(src, m, "kinematics"), m, "kinematics")
+        if source.child_width(m) > 3:
+            hooks += KIN_CHILD
     if m.nv < 32 and part in ("engine", "forward"):
         hooks += ENGINE_SMALL_NV if part == "engine" else ENGINE_SMALL_NV[:1]
     if part == "engine":

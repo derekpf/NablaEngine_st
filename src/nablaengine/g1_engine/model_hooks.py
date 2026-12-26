@@ -11,6 +11,10 @@ KIN_CHILD = (
     ("  for (int i = 0; i < 3; i++) ch[i] = i < n ? c_child[3 * b + i] : 0;",
      "  for (int i = 0; i < NCH; i++) ch[i] = i < n ? c_child[NCH * b + i] : 0;", 1),
     ("  int ch[3];", "  int ch[NCH];", 2),
+    ("      for (int i = 0; i < 3; i++)\n        if (i < nch) {", "      for (int i = 0; i < NCH; i++)\n        if (i < nch) {",
+     1),
+    ("      for (int i = 0; i < 3; i++) {\n        if (i >= nch) break;",
+     "      for (int i = 0; i < NCH; i++) {\n        if (i >= nch) break;", 1),
 )
 ENGINE_SMALL_NV = (
     ("  const int r0 = lane, r1 = lane + 32;\n  const bool has1 = r1 < NV;",
