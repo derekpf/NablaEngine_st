@@ -358,7 +358,7 @@ def forest_hold_defines(target=None, text="", options=()):
     if target not in FOREST_HOLD_TARGETS:
         return []
     out = []
-    own = lambda name: any(o == f"-D{name}" or o.startswith(f"-D{name}=") for o in options)
+    own = defined_macros(options).__contains__
     if "DK_HESS_UNROLLED" in text and not (os.environ.get(FOREST_HESS_VAR) or "").strip() \
             and not own("DK_FOREST_HESS_UNROLL"):
         out.append("-DDK_FOREST_HESS_UNROLL=0")
@@ -400,7 +400,7 @@ def capbox_coop_defines(target=None, text="", options=(), forest=False):
     v = (os.environ.get(CAPBOX_COOP_VAR) or "0").strip()
     if v not in ("0", "1"):
         raise ValueError(f"${CAPBOX_COOP_VAR}={v!r}: must be 0 or 1")
-    if v == "1" or any(o == "-DDK_CAPBOX_COOP" or o.startswith("-DDK_CAPBOX_COOP=") for o in options):
+    if v == "1" or "DK_CAPBOX_COOP" in defined_macros(options):
         return []
     return ["-DDK_CAPBOX_COOP=0"]
 

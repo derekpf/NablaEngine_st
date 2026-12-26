@@ -23,7 +23,7 @@ functions have the same names, arguments and results (see "PyTorch" below).
 info = jax_ffi.init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=None, params=None,
                     max_contacts=None, max_rows=None, motor_limits=None, contact_forces=False, actuator=None,
                     contact_surrogate=False, foot_wrench=None, contact_frame=False, contact_grad=False,
-                    noslip_pairs=None, foot_normal=False, capacity_diag=False)
+                    noslip_pairs=None, foot_normal=False, capacity_diag=False, instance=None, variants=None)
 ```
 
 Loads (or builds) the library for a model and registers the FFI targets. Idempotent, and called implicitly by every
@@ -37,6 +37,11 @@ FFI calls are bound to their library when they are traced, so select a library b
   else the copy packaged with the wheel) are used.
 - `com_body`: the body that takes the per-world COM offset `com` (default `torso_link` on a G1-class model; the forest
   engine has no default for other models).
+- `variants`: the adjoint variants to build, `(clamp_kv, normal)` each, a compilation unit per variant (default: all 12).
+  A call with another one raises `ValueError`. One variant: on an RTX 5080 with 8 jobs the G1 builds in 29 s instead
+  of 77 s, and its library takes 6 MB instead of 36 MB.
+- `instance`: a string that sets this library apart from others of the same build, with its own `info["key"]` (a
+  library holds one terrain).
 - The other arguments are build options described in the sections below (`terrain`: `docs/terrain.md`).
 
 The returned dict holds the library path and cache key, `arch`, `arch_flags`, `engine`, `forward` (`"split"`, or

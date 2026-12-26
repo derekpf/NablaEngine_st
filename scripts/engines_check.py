@@ -232,6 +232,13 @@ def sec_switch():
                              u_c["dk_kv0_n3.cu"].count("info[w * 6 + 5]"), u_c["dk_ffi.cu"].count("dims_are(*info, {B, 6})")]
         res["f16_without"] = sum(v.count("cap_xrows") + v.count("cap_con") + v.count("{B, 6}") for v in u_p.values())
         res["f16_off_is_plain"] = u_f == u_p
+        kv = dict(com_body="torso_link", variants=((1, 3),))
+        u_1 = jax_ffi.library_sources(mo, mt["foot_pairs"], **kv)[0]
+        u_1s = jax_ffi.library_sources(mo, mt["foot_pairs"], forward_unit=True, **kv)[0]
+        res["f17_units"] = [sorted(u_1), sorted(u_1s)]
+        res["f17_forward"] = ["k_pre<<<" in u[k] for u, k in ((u_1, "dk_kv1_n3.cu"), (u_1s, "dk_fwd.cu"),
+                                                                 (u_1s, "dk_kv1_n3.cu"))]
+        res["f17_same_adjoint"] = u_1s["dk_kv1_n3.cu"] == u_p["dk_kv1_n3.cu"]
         try:
             jax_ffi.library_sources(mt_, mt["foot_pairs"], capacity_diag=True)
             res["f16_tree_refuses"] = False
@@ -255,7 +262,9 @@ def sec_switch():
           and res["f15_sand_reads"] > 0 and res["f15_words"] and res["f15_without"] == 0
           and res["f15_needs_foot_offset"]
           and min(res["f16_counts"]) > 0 and res["f16_without"] == 0 and res["f16_off_is_plain"]
-          and res["f16_tree_refuses"])
+          and res["f16_tree_refuses"]
+          and res["f17_units"] == [["dk_ffi.cu", "dk_kv1_n3.cu"], ["dk_ffi.cu", "dk_fwd.cu", "dk_kv1_n3.cu"]]
+          and res["f17_forward"] == [True, True, False] and res["f17_same_adjoint"])
     return bool(ok), res
 
 

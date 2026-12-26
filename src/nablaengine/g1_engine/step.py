@@ -2848,6 +2848,7 @@ __device__ __forceinline__ void hf_prism(const float (*v)[3], float zb, const fl
     return;
   }
   // disjoint: the face-region ends in front of their face (exact distances), then the closest edge pair if it is closer
+  const bool point = dot3_rn(d, d) == 0.f;  // a sphere's core: both ends are the same candidate
   float dmin = 3.4e38f;
 #pragma unroll
   for (int f = 0; f < 5; f++) {
@@ -2856,7 +2857,7 @@ __device__ __forceinline__ void hf_prism(const float (*v)[3], float zb, const fl
     if (h0 < 0.f) continue;  // behind the face (then the whole region part is: no pierce)
 #pragma unroll
     for (int e = 0; e < 2; e++) {
-      if (e == 1 && !(ti1[f] > ti0[f])) break;
+      if (e == 1 && (point || !(ti1[f] > ti0[f]))) break;
       const float t = e ? ti1[f] : ti0[f], h = e ? h1 : h0;
       dmin = fminf(dmin, h);
       if (RSUB(h, r) >= 0.f) continue;

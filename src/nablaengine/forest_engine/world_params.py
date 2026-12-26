@@ -164,8 +164,7 @@ def apply_params(src, m, params, part, pw_off):
         return src
     from nablaengine.forest_engine import model_hooks
     from nablaengine.forest_engine import body_params
-    for a, b in G.STRIDE:
-        src = src.replace(a, b)
+    src = G.strided(src)
     inertial = body_params.inertial_active(params)
     torso = "torso_mass" in params.fields or "torso_inertia" in params.fields or inertial
     if part == "kinematics":

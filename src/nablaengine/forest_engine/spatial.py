@@ -5,6 +5,8 @@
 # engine's.
 """Spatial tendons in the forest engine (with forest_engine.tendon): length and Jacobian of site paths with pulleys and
 sphere / cylinder wrapping (side sites, inside side sites), forward and adjoint."""
+import re
+
 import mujoco
 import numpy as np
 
@@ -947,6 +949,9 @@ def _rewrite(b):
     b = b.replace("act += tact_qfrc(s.qpos, s.qvel, ctrl, i, &aclamp, &uclamp, &clamp);",
                   "act += sp_tact_qfrc(i);")
     b = b.replace("  tact_implicit(s, h, lane);", "  sp_tact_implicit(s, h, lane);")
+    left = re.search(r"\+= tact_qfrc\(|^ +tact_implicit\(s|clamp\[cr >> 5\]", b, re.M)
+    if left:
+        raise RuntimeError(f"forest_engine.spatial: {left[0]!r} of the fixed tendons' actuators is still used")
     return b
 
 

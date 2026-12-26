@@ -20,6 +20,7 @@ class Converted:
     xml: str
     body_map: np.ndarray
     notes: list = field(default_factory=list)
+    changed: list = field(default_factory=list)  # the notes of changes to the source's dynamics
     fused: dict = field(default_factory=dict)
     geom_invweight: np.ndarray = None
 
@@ -328,12 +329,13 @@ def to_engine(xml, assets=None, keep=(), drop_types=(), cone="source", invweight
     m0 = mujoco.MjModel.from_xml_string(named, assets)
     dis = int(m0.opt.disableflags)
     no_contact = bool(dis & (D.mjDSBL_CONTACT | D.mjDSBL_CONSTRAINT))
-    pairs = [] if no_contact else filter_pairs(m0)
+    pairs = params = []
     if not no_contact:
-        pairs += [(int(a), int(b)) for a, b in zip(m0.pair_geom1, m0.pair_geom2)]
-    params = [mixed(m0, a, b) for a, b in pairs[:len(pairs) - m0.npair]]
-    params += [(int(m0.pair_dim[p]), list(m0.pair_friction[p]), list(m0.pair_solref[p]), list(m0.pair_solimp[p]),
-                float(m0.pair_margin[p]), float(m0.pair_gap[p])) for p in range(m0.npair)]
+        pairs = filter_pairs(m0)
+        params = [mixed(m0, a, b) for a, b in pairs]
+        pairs = pairs + [(int(a), int(b)) for a, b in zip(m0.pair_geom1, m0.pair_geom2)]
+        params += [(int(m0.pair_dim[p]), list(m0.pair_friction[p]), list(m0.pair_solref[p]), list(m0.pair_solimp[p]),
+                    float(m0.pair_margin[p]), float(m0.pair_gap[p])) for p in range(m0.npair)]
     gname = [m0.geom(g).name for g in range(m0.ngeom)]
     wid = np.asarray(m0.body_weldid)
     static = lambda g: wid[m0.geom_bodyid[g]] == 0 or m0.body_mocapid[wid[m0.geom_bodyid[g]]] >= 0
@@ -359,6 +361,12 @@ def to_engine(xml, assets=None, keep=(), drop_types=(), cone="source", invweight
     spec = mujoco.MjSpec.from_string(ET.tostring(root, encoding="unicode"), assets=assets)
     notes = [f"contact pairs left out: {', '.join(gname[a] + '-' + gname[b] for a, b in dropped)}"] if dropped else []
     notes += notes0
+    changed = []
+
+    def change(note):
+        notes.append(note)
+        changed.append(note)
+
     assert len(spec.actuators) == m0.nu
     for aid, a in enumerate(spec.actuators):
         if _is_general(m0, aid):
@@ -389,8 +397,6 @@ def to_engine(xml, assets=None, keep=(), drop_types=(), cone="source", invweight
             t.springlength = list(map(float, m0.tendon_lengthspring[tid]))
     for g in spec.geoms:
         g.contype = g.conaffinity = 0
-    for p in spec.pairs:
-        spec.delete(p)
     for e in spec.excludes:
         spec.delete(e)
     c6 = []
@@ -402,14 +408,14 @@ def to_engine(xml, assets=None, keep=(), drop_types=(), cone="source", invweight
             condim = condim6_to
         if (margin or gap) and not _margin_ok(m0, g1, g2, margin, gap):
             if margin:
-                notes.append(f"pair {gname[g1]}-{gname[g2]}: margin {margin} / gap {gap} -> 0 (the forest engine has "
-                             "no margin on this pair type: forest_engine.margin)")
+                change(f"pair {gname[g1]}-{gname[g2]}: margin {margin} / gap {gap} -> 0 (the forest engine has "
+                       "no margin on this pair type: forest_engine.margin)")
             margin = gap = 0.0
         spec.add_pair(name=f"p{i}_{gname[g1]}__{gname[g2]}", geomname1=gname[g1], geomname2=gname[g2], condim=condim,
                       friction=fr, solref=solref, solimp=solimp, margin=margin, gap=gap)
     if c6:
-        notes.append(f"condim 6 -> {condim6_to} (condim6_to={condim6_to}: rolling / torsional friction dropped) on "
-                     f"{len(c6)} pairs: {', '.join(c6[:8])}{' ...' if len(c6) > 8 else ''}")
+        change(f"condim 6 -> {condim6_to} (condim6_to={condim6_to}: rolling / torsional friction dropped) on "
+               f"{len(c6)} pairs: {', '.join(c6[:8])}{' ...' if len(c6) > 8 else ''}")
         warnings.warn(f"nablaengine.envs.convert: condim6_to={condim6_to}: {len(c6)} condim-6 contact pairs converted "
                       f"to condim {condim6_to} (rolling and torsional friction dropped: not the source's dynamics)",
                       RuntimeWarning, stacklevel=2)
@@ -424,7 +430,7 @@ def to_engine(xml, assets=None, keep=(), drop_types=(), cone="source", invweight
         if j.margin:
             jid = mujoco.mj_name2id(m0, mujoco.mjtObj.mjOBJ_JOINT, j.name)
             if m0.jnt_limited[jid] and not dis & (D.mjDSBL_CONSTRAINT | D.mjDSBL_LIMIT):
-                notes.append(f"joint {j.name}: limit margin {j.margin} -> 0")
+                change(f"joint {j.name}: limit margin {j.margin} -> 0")
             j.margin = 0.0
     if dis & D.mjDSBL_GRAVITY:
         o.gravity = [0.0, 0.0, 0.0]
@@ -446,10 +452,10 @@ def to_engine(xml, assets=None, keep=(), drop_types=(), cone="source", invweight
     o.enableflags = int(o.enableflags) & ~int(mujoco.mjtEnableBit.mjENBL_ENERGY)
     I = mujoco.mjtIntegrator
     if "integrator" not in keep and int(o.integrator) not in (int(I.mjINT_EULER), int(I.mjINT_IMPLICITFAST)):
-        notes.append(f"integrator {I(int(o.integrator)).name} -> mjINT_EULER")
+        change(f"integrator {I(int(o.integrator)).name} -> mjINT_EULER")
         o.integrator = I.mjINT_EULER
     if int(o.cone) == int(mujoco.mjtCone.mjCONE_ELLIPTIC) and spec.pairs and cone == "pyramidal":
-        notes.append("cone elliptic -> pyramidal (cone='pyramidal')")
+        change("cone elliptic -> pyramidal (cone='pyramidal')")
         o.cone = mujoco.mjtCone.mjCONE_PYRAMIDAL
     mocap = [b.name for b in spec.bodies[1:] if b.mocap]
     for b in spec.bodies[1:]:
@@ -479,7 +485,7 @@ def to_engine(xml, assets=None, keep=(), drop_types=(), cone="source", invweight
         from nablaengine.g1_engine import elliptic
         ok, why = elliptic.supported(m)
         if not ok:
-            notes.append(f"cone elliptic -> pyramidal ({why})")
+            change(f"cone elliptic -> pyramidal ({why})")
             spec.option.cone = mujoco.mjtCone.mjCONE_PYRAMIDAL
             m = spec.compile()
     if gmix:
@@ -549,7 +555,7 @@ def to_engine(xml, assets=None, keep=(), drop_types=(), cone="source", invweight
         _check_general_actuators(m0, m)
     if sens and sens[1]:
         _check_sensors(m0, m, *sens)
-    return Converted(m, m0, spec.to_xml(), body_map, notes, fused, ginvw)
+    return Converted(m, m0, spec.to_xml(), body_map, notes, changed, fused, ginvw)
 
 
 _FRAME_SENSORS = {int(getattr(mujoco.mjtSensor, f"mjSENS_FRAME{k}")) for k in (

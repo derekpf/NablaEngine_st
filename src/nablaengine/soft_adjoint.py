@@ -28,7 +28,7 @@ import re
 
 import numpy as np
 
-VARIANT = (1, 3)  # the adjoint's (clamp_kv, normal), jax_ffi's defaults
+VARIANT = (1, 3)  # the adjoint's (clamp_kv, normal): jax_ffi's normal, clamped actuator forces differentiated exactly
 PREFIX = "libdk_soft"
 PRE_UNIT = "precontact.cu"
 _BUILT = collections.Counter()  # the SoftAdjoints of each library in this process
@@ -198,7 +198,7 @@ def library_sources(m, *, com_body=None, params=None, terrain=None, max_contacts
     soft_adjoint.check(m, params)
     kw = dict(max_contacts=max_contacts, max_rows=max_rows, params=params)
     base, consts, defines = jax_ffi.library_sources(m, [], forward_unit=True, target=arch, terrain=terrain,
-                                                    com_body=com_body, **kw)
+                                                    com_body=com_body, variants=(VARIANT,), **kw)
     tag = jax_ffi._tag(VARIANT)
     adj, ffi, words = f"{tag}.cu", base["dk_ffi.cu"], 0
     # (without jax_ffi.latency_mode's warps per world: one here)
@@ -238,7 +238,7 @@ def softening(stickslip=0.0, liftoff=0.0, limit=0.0, frictionloss=0.0, precontac
     import jax
     import jax.numpy as jnp
     values = (stickslip, liftoff, limit, frictionloss, (0.0,) * 5 if precontact_solimp is None else precontact_solimp)
-    if [jnp.shape(x) for x in values] != [()] * 4 + [(5,)]:
+    if [np.shape(x) for x in values] != [()] * 4 + [(5,)]:
         raise ValueError("soft_adjoint: scalar softnesses and a precontact_solimp of 5 values")
     for i, x in enumerate(values):
         if not isinstance(x, jax.core.Tracer) and not (np.isfinite(x).all() and (i == 4 or x >= 0)):

@@ -1,6 +1,8 @@
 """Per-world physics parameters (nablaengine.params.PhysicsParams) in the G1 engine's text: apply() edits the engine
 (adjoint.cuda_source), the host kernels (host.KERNEL) and the kinematics (kinematics.KIN_DEVICE) of a build with
 parameters; a build without them is unchanged."""
+import re
+
 from nablaengine.g1_engine import model_hooks, source
 
 
@@ -24,6 +26,18 @@ STRIDE = (
     ("com[(size_t)w * COM_WORDS + lane]", "com[(size_t)w * COM_STRIDE + lane]"),
     ("com + (size_t)w * COM_WORDS + 3", "com + (size_t)w * COM_STRIDE + 3"),
 )
+
+
+def strided(src):
+    """src with com rows of COM_STRIDE words: the COM offset's (and the fixtures'), then the parameters'."""
+    for a, b in STRIDE:
+        src = src.replace(a, b)
+    left = re.search(r"com(\[| \+ )(\(size_t\))?w \* (3|COM_WORDS)\b", src)
+    if left:
+        raise RuntimeError(f"world_params: {left[0]!r}: a com row without the parameters")
+    return src
+
+
 LOAD = ("  if (lane < 3) s.com[lane] = com[(size_t)w * COM_STRIDE + lane];\n",
         "  if (lane < 3) s.com[lane] = com[(size_t)w * COM_STRIDE + lane];\n"
         "  for (int i = lane; i < NPARAM; i += 32) s.pw[i] = com[(size_t)w * COM_STRIDE + PW_OFF + i];  // (world_params)\n"
@@ -138,7 +152,7 @@ __device__ __noinline__ void contact_param_vjp(const float* Vv, const float* Va,
     else {
       const float yv = (raw - dmin) / (dmax - dmin), y_ = lo ? x : 1.f - x, ym = lo ? mid : 1.f - mid;
       const float dydx = power * powf(y_, power - 1.f) / powf(ym, power - 1.f);
-      const float dydm = -(power - 1.f) * powf(y_, power) / powf(ym, power) * (lo ? 1.f : 1.f);
+      const float dydm = -(power - 1.f) * powf(y_, power) / powf(ym, power);
       di[2] = (1.f - yv) * fmin_; di[3] = yv * fmax_;
       di[4] = (dmax - dmin) * dydx * (-x / width);
       di[5] = (dmax - dmin) * dydm * fmid;
@@ -407,8 +421,7 @@ def apply_params(src, m, params, part, pw_off=3):
         return src
     if int(m.opt.cone) == 1:
         raise ValueError("per-world physics parameters with the elliptic friction cone: not supported yet")
-    for a, b in STRIDE:
-        src = src.replace(a, b)
+    src = strided(src)
     torso = "torso_mass" in params.fields or "torso_inertia" in params.fields
     if part == "kinematics":
         return _torso(src, part) if torso else src

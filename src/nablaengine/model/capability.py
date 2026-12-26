@@ -278,9 +278,7 @@ def check(m, foot_pairs=None, com_body=COM_BODY, scope="engine"):
                  for p in range(m.npair) if 3 in _pair_codes(m, p))
     cyl_ok = all(_pair_codes(m, p) in ((0, 5), (1, 5), (2, 5), (5, 5), (3, 5), (5, 6)) for p in range(m.npair)
                  if 5 in _pair_codes(m, p))
-    mesh_ok = True
     add("H14b", types - {3, 5, 6} <= ADJOINT_TYPES and (3 not in types or box_ok) and (5 not in types or cyl_ok)
-        and (6 not in types or mesh_ok)
         and not planes_off_world, "error",
         "contact pair geoms are planes (on the world body), spheres or capsules in the adjoint, boxes in pairs "
         "with planes, spheres, capsules or boxes (model_hooks.py), cylinders (g1_engine.cylinder, cylccd) and meshes "
@@ -307,7 +305,7 @@ def check(m, foot_pairs=None, com_body=COM_BODY, scope="engine"):
     from nablaengine.g1_engine import elliptic as _ell
     ell_ok = _ell.applies(m) and _ell.supported(m)[0]
     add("H18", m.opt.cone == mujoco.mjtCone.mjCONE_PYRAMIDAL or ell_ok, "error",
-        "pyramidal friction cone, or elliptic with condim 1 / 3 pairs, isotropic sliding friction and no "
+        "pyramidal friction cone, or elliptic with condim 1, 3 or 4 pairs, isotropic sliding friction and no "
         "solreffriction (g1_engine.elliptic: forward and adjoint)",
         mujoco.mjtCone(int(m.opt.cone)).name + ("" if not _ell.applies(m) or ell_ok else f" ({_ell.supported(m)[1]})"))
     neg = dict(pairs=int((m.pair_solref <= 0).any(axis=1).sum()), joints=int((m.jnt_solref[1:] <= 0).any(axis=1).sum()),
@@ -508,7 +506,8 @@ def check_forest(m, foot_pairs=None, com_body=None):
               and (not affine or m.actuator_biasprm[a, 0] == 0.0)
               and m.actuator_gear[a, 0] == 1.0 and not np.any(m.actuator_gear[a, 1:])
               and (not m.actuator_forcelimited[a] or m.actuator_forcerange[a, 0] == -m.actuator_forcerange[a, 1]))
-        seen.add(dof)
+        if joint:
+            seen.add(dof)
         if not ok:
             bad.append(_name(m, mujoco.mjtObj.mjOBJ_ACTUATOR, a))
     add("T5", not bad, "actuators without activation dynamics or muscle curves: a joint transmission on a hinge or "

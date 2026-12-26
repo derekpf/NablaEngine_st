@@ -289,10 +289,10 @@ extern "C" int dk_set_constants(const float* p, long long n) {
   g_consts.swap(c);
   return 0;
 }
-extern "C" void dk_sizes(long long* o) {  // variant order of the units (VARIANTS), then their sizes
+extern "C" void dk_sizes(long long* o) {  // per unit of a variant, in their order: its sizes
   for (int v = 0; v < NVARIANT; v++) kSizes[v](o + 9 * v);
 }
-// per variant (VARIANTS order) k_adjoint's launch on device dev: (dynamic shared memory, resident worlds per SM); zeros
+// per variant's unit k_adjoint's launch on device dev: (dynamic shared memory, resident worlds per SM); zeros
 // before the device's first call
 extern "C" int dk_launch_info(int dev, long long* o) {
   int rc = 0;
@@ -703,7 +703,7 @@ def ensure_jax_ffi():
         jax.ffi = sys.modules["jax.ffi"] = ffi
 
 
-def surrogate_units(units, ffi_unit="dk_ffi.cu"):
+def surrogate_units(units, nvariants, ffi_unit="dk_ffi.cu"):
     """A contact_surrogate build's edits of the library's units (in place): every variant unit's <unit>_adjoint takes
     cone_mu, impulse_clip after clamp_soft and passes them to k_adjoint; the FFI unit's declarations, bwd_impl (the
     existing handlers pass the surrogates off) and the handlers FFI_SURROGATE (absent: the PyTorch library)."""
@@ -717,7 +717,7 @@ def surrogate_units(units, ffi_unit="dk_ffi.cu"):
     if ffi_unit in units:
         t = units[ffi_unit]
         n = t.count("int*, const float*, float);")
-        assert n == 1 + len(VARIANTS), n
+        assert n == 1 + nvariants, n
         t = t.replace("int*, const float*, float);", "int*, const float*, float, float, float);")
         a = "ffi::ScratchAllocator* scratch = nullptr) {"
         b = "               clamp_soft);\n  if (rc) return cuda_error((cudaError_t)rc, \"k_adjoint launch\");"
@@ -1017,12 +1017,18 @@ def _warn_rows(m, mc_in, mr_in, mc, nefc):
                          "keeps every contact's rows"), RuntimeWarning, stacklevel=3)
 
 
+def forward_variant(variants):
+    """The variant whose unit has the forward kernels."""
+    return FWD_VARIANT if FWD_VARIANT in variants else variants[0]
+
+
 def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None, com_body=None, params=None,
                     max_contacts=None, max_rows=None, motor=None, contact_forces=False, bam=None, surrogate=False,
-                    contact_grad=False, noslip_pairs=None, capacity_diag=False):
+                    contact_grad=False, noslip_pairs=None, capacity_diag=False, variants=VARIANTS):
     """({file name: CUDA source} of the library's translation units, the packed constants, the per-unit -D options).
-    forward_unit: the forward and kinematics kernels in a unit of their own, FWD_UNIT.cu (the text of FWD_VARIANT's unit,
-    built with other architecture flags: cuda.arch_flags('forward')), every adjoint variant's unit without them. target:
+    variants: the adjoint's (clamp_kv, normal), a unit each. The forward and kinematics kernels are in forward_variant's;
+    forward_unit: in a unit of their own, FWD_UNIT.cu (the text of that variant's unit, built with other architecture
+    flags: cuda.arch_flags('forward')), every adjoint variant's unit without them. target:
     the build target (default cuda.arch()), whose forward-unit -D options (cuda.unit_defines: the register caps on
     sm_90) the unit with the forward kernels gets. terrain: a nablaengine.terrain.TerrainConfig (a terrain build: every
     unit gets <unit>_set_terrain; the PyTorch interface's library only). com_body: the COM-offset body. params: a
@@ -1226,11 +1232,12 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
         if os.environ.get("DK_ADJ_STAGE") and (E.forest or adj_stage(E, m) != adj_stage_default(E)):
             defines[f"{pfx}.cu"].append(f"-DDK_ADJ_STAGE={adj_stage(E, m)}")
 
-    for v in VARIANTS:
-        unit(v, v == FWD_VARIANT and not forward_unit, _tag(v))
+    fwd = forward_variant(variants)
+    for v in variants:
+        unit(v, v == fwd and not forward_unit, _tag(v))
     if forward_unit:
-        unit(FWD_VARIANT, True, FWD_UNIT)
-    fp = FWD_UNIT if forward_unit else _tag(FWD_VARIANT)
+        unit(fwd, True, FWD_UNIT)
+    fp = FWD_UNIT if forward_unit else _tag(fwd)
     if act_hooks is not None:
         units[f"{fp}.cu"] = act_hooks.fwd_shim(units[f"{fp}.cu"])
         for u in list(units):
@@ -1248,7 +1255,7 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
             defines[u] = defines.get(u, []) + ["-DDK_ADJ_WARPS=2"]
     from nablaengine.g1_engine.adjoint import with_adj_bounds
     light = E.forest and cuda.forest_adj_light(m)
-    for v in VARIANTS:
+    for v in variants:
         u = f"{_tag(v)}.cu"
         caps = cuda.adjoint_defines(target, defines[u], forest=E.forest, light=light)
         caps += cuda.tree_adj_cap_defines(target, defines[u] + caps, forest=E.forest, terrain=ter is not None)
@@ -1268,13 +1275,13 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
         ("TAPE_NONCONV", f"{g1_tape.FLAG_NONCONV}u"), ("TAPE_SINGULAR", f"{g1_tape.FLAG_SINGULAR}u"),
         ("ADJ_REPLAY_MISMATCH", adjoint.ADJ_REPLAY_MISMATCH), ("NONFINITE_QPOS", NONFINITE_QPOS),
         ("NONFINITE_QVEL", NONFINITE_QVEL), ("NONFINITE_CTRL", NONFINITE_CTRL), ("NONFINITE_COT", NONFINITE_COT),
-        ("NONFINITE_SHIFT", NONFINITE_SHIFT), ("NCONST", len(consts)), ("NVARIANT", len(VARIANTS)),
+        ("NONFINITE_SHIFT", NONFINITE_SHIFT), ("NCONST", len(consts)), ("NVARIANT", len(variants)),
         ("NDIAG", len(DIAG)), ("MAX_DEVICES", MAX_DEVICES), ("NSLOT", NSLOT), ("NLAST", len(LAST)),
         ("UPLOAD_ERR_SMEM", UPLOAD_ERR_SMEM), ("OVERFLOW_CONTACTS", OVERFLOW_CONTACTS),
         ("OVERFLOW_ROWS", OVERFLOW_ROWS))]
     defs += [f"#define D_{name.upper()} {i}" for i, name in enumerate(DIAG)]
     decls = []
-    for v in VARIANTS:
+    for v in variants:
         t = _tag(v)
         decls.append(f'extern "C" int {t}_upload(const float*, cudaStream_t);')
         decls.append(f'extern "C" int {t}_adjoint(cudaStream_t, int, int, const float*, const float*, const float*, '
@@ -1292,19 +1299,19 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
                  f'const float*, float*, float*);')
     decls.append(f"static const KinFn kKin = {fp}_kinematics;")
     decls.append(f"static const KinVjpFn kKinVjp = {fp}_kinematics_vjp;")
-    upload = [f"{_tag(v)}_upload" for v in VARIANTS]
+    upload = [f"{_tag(v)}_upload" for v in variants]
     if forward_unit:
-        t = _tag(FWD_VARIANT)
+        t = _tag(fwd)
         decls.append(f'extern "C" int {FWD_UNIT}_upload(const float*, cudaStream_t);')
         decls.append(f"static int {t}_upload_fwd(const float* p, cudaStream_t st) {{ const int rc = {t}_upload(p, st); "
                      f"return rc ? rc : {FWD_UNIT}_upload(p, st); }}")
-        upload[VARIANTS.index(FWD_VARIANT)] = f"{t}_upload_fwd"
+        upload[variants.index(fwd)] = f"{t}_upload_fwd"
     decls.append("static const UploadFn kUpload[NVARIANT] = {" + ", ".join(upload) + "};")
     decls.append("typedef void (*SizesFn)(long long*);")
-    decls.append("static const SizesFn kSizes[NVARIANT] = {" + ", ".join(f"{_tag(v)}_sizes" for v in VARIANTS) + "};")
-    decls.append("static const LaunchFn kLaunch[NVARIANT] = {" + ", ".join(f"{_tag(v)}_launch" for v in VARIANTS)
+    decls.append("static const SizesFn kSizes[NVARIANT] = {" + ", ".join(f"{_tag(v)}_sizes" for v in variants) + "};")
+    decls.append("static const LaunchFn kLaunch[NVARIANT] = {" + ", ".join(f"{_tag(v)}_launch" for v in variants)
                  + "};")
-    adj = [[f"{_tag((kv, n))}_adjoint" if (kv, n) in VARIANTS else "nullptr" for n in range(4)] for kv in range(3)]
+    adj = [[f"{_tag((kv, n))}_adjoint" if (kv, n) in variants else "nullptr" for n in range(4)] for kv in range(3)]
     decls.append("static const AdjointFn kAdjoint[3][4] = {" + ", ".join("{" + ", ".join(r) + "}" for r in adj) + "};")
     decls.append(f"static const ForwardFn kForward = {fp}_forward;")
     decls.append(f"static long long (*const kWorkBytes)(int) = {fp}_work_bytes;")
@@ -1337,9 +1344,9 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
         u = u.replace("dims_are(com, {B, 3})", f"dims_are(com, {{B, {cw}}})").replace("dims_are(com, {*B, 3})", f"dims_are(com, {{*B, {cw}}})")
         units["dk_ffi.cu"] = u
     if surrogate:
-        surrogate_units(units)
+        surrogate_units(units, len(variants))
     if _cvjp is not None:
-        _cvjp.units(units, cspec, len(VARIANTS))
+        _cvjp.units(units, cspec, len(variants))
     if _capd is not None:
         units["dk_ffi.cu"] = _capd.ffi(units["dk_ffi.cu"])
     defines["dk_ffi.cu"] = []
@@ -1387,7 +1394,7 @@ def _noslip_pairs(m, foot_pairs, spec):
 
 def build_plan(m, foot_pairs, arch, terrain=None, com_body=None, params=None, max_contacts=None, max_rows=None,
                motor=None, contact_forces=False, bam=None, surrogate=False, contact_grad=False, noslip_pairs=None,
-               capacity_diag=False):
+               capacity_diag=False, variants=VARIANTS):
     """How init() builds the library for build target arch: dict(units, consts, defines (library_sources), unit_arch
     ({unit: architecture flags} where they are not -arch=<arch>: every unit on sm_120 by default, the forward unit only
     with $DK_SM120_FRONTEND=split; cuda.arch_flags), arch_flags (forward, adjoint), split (the forward / kinematics
@@ -1412,8 +1419,9 @@ def build_plan(m, foot_pairs, arch, terrain=None, com_body=None, params=None, ma
     if capacity_diag:
         cap["capacity_diag"] = True
     units, consts, defines = library_sources(m, foot_pairs, forward_unit=split, target=arch, terrain=terrain,
-                                              com_body=com_body, **({"params": params} if params else {}), **cap)
-    fu = FWD_UNIT if split else _tag(FWD_VARIANT)
+                                              com_body=com_body, variants=variants,
+                                              **({"params": params} if params else {}), **cap)
+    fu = FWD_UNIT if split else _tag(forward_variant(variants))
     fwd_defines = [d for d in defines[f"{fu}.cu"]
                    if not d.startswith(("-DDK_ADJ_CLAMP_KV=", "-DDK_ADJ_NORMAL="))]
     unit_arch = {n: f for n, f in ((n, fwd_flags if split and n == f"{FWD_UNIT}.cu" else adj_flags) for n in units)
@@ -1565,7 +1573,7 @@ def load_library(path):
 def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=None, params=None, max_contacts=None,
          max_rows=None, motor_limits=None, contact_forces=False, actuator=None, contact_surrogate=False,
          foot_wrench=None, contact_frame=False, contact_grad=False, noslip_pairs=None, foot_normal=False,
-         capacity_diag=False, instance=None):
+         capacity_diag=False, instance=None, variants=None):
     """Load the library for the model (build it on first use), hand it the model constants and register the FFI
     targets, and make it the current library (select()); idempotent (a call with no arguments returns the current
     library; one for a model and options already loaded makes that library current again; another model or build
@@ -1581,7 +1589,7 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
     com_layout(); path, key, arch, rec_words, sizes per variant, built, arch_flags {forward, adjoint}, forward_defines: the -D options
     the forward unit gets for the target, e.g. sm_90's register caps, [] elsewhere; forward_unit: the prefix of the
     library's forward / kinematics entries, <forward_unit>_forward / _kinematics / _kinematics_vjp: dk_fwd where that
-    unit has flags of its own, else FWD_VARIANT's unit dk_kv0_n3; forward: the forward kernels, "split" (k_pre /
+    unit has flags of its own, else forward_variant()'s unit; forward: the forward kernels, "split" (k_pre /
     k_post, the default) or "fused" (k_substep, $DK_FOREST_FUSED=1: fused_mode())). terrain: a
     nablaengine.terrain.TerrainConfig for a
     terrain build (set_terrain() uploads the terrain, raycast() measures it). com_body: the body that
@@ -1623,7 +1631,8 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
     (capacity_counts(); forest_engine.capacity_diag; docs/api.md "Capacity diagnostics"); the state, tape, contacts
     and gradients bitwise those of the build without it. instance: a name for a library state of its own (loaded from
     the same build, with its own info["key"]): a library holds one terrain, so models that differ only in their terrain
-    each take an instance."""
+    each take an instance. variants: the adjoint variants to build, (clamp_kv, normal) each (None: every one, VARIANTS);
+    the others are refused. One takes a fraction of the build's time."""
     from nablaengine import _backend
     if _backend.name() == "metal":
         raise ImportError("nablaengine.jax_ffi: JAX is not supported on Apple GPUs; use nablaengine.torch_ffi")
@@ -1637,8 +1646,12 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
         if (_STATE and model_dir is None and model is None and terrain is None and not params and max_contacts is None
                 and max_rows is None and act is None and not contact_forces and not contact_surrogate
                 and foot_wrench is None and not contact_frame and not contact_grad
-                and noslip_pairs is None and not foot_normal and not capacity_diag and instance is None):
+                and noslip_pairs is None and not foot_normal and not capacity_diag and instance is None
+                and variants is None):
             return _STATE["info"]
+        variants = VARIANTS if variants is None else tuple(sorted({(int(kv), int(n)) for kv, n in variants}))
+        if not variants or not set(variants) <= set(VARIANTS):
+            raise ValueError(f"nablaengine.jax_ffi: variants {variants}: one or more of {VARIANTS}")
         m, fp, com = _model(model_dir, model, foot_pairs, com_body)
         E = engines.modules(m)
         actuators.check_engine(act, E.forest, "jax_ffi.init")
@@ -1659,7 +1672,7 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
         if cspec is not None:
             contact_forces = cspec
         nsp = _noslip_pairs(m, fp, noslip_pairs)
-        plan = build_plan(m, fp, arch, terrain, com, params, mc_in, mr_in, motor, contact_forces,
+        plan = build_plan(m, fp, arch, terrain, com, params, mc_in, mr_in, motor, contact_forces, variants=variants,
                           **({"bam": bam} if bam is not None else {}),
                           **({"surrogate": True} if contact_surrogate else {}),
                           **({"contact_grad": True} if contact_grad else {}),
@@ -1691,14 +1704,14 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
         rc = lib.dk_set_constants(c.ctypes.data, len(c))
         if rc:
             raise RuntimeError(f"nablaengine.jax_ffi: dk_set_constants failed ({rc})")
-        sz = np.zeros(9 * len(VARIANTS), np.int64)
+        sz = np.zeros(9 * len(variants), np.int64)
         lib.dk_sizes(ctypes.c_void_p(sz.ctypes.data))
-        sz = sz.reshape(len(VARIANTS), 9)
+        sz = sz.reshape(len(variants), 9)
         rec = g1_tape.rec_words(m, mc, g1_tape.kind(terrain), mr_in, **({"motor": True} if motor else {}))
         if bam is not None:
             rec += _bam_tape_words(m)
         rec += _gain_tape_words(m, params)
-        for v, row in zip(VARIANTS, sz):
+        for v, row in zip(variants, sz):
             assert tuple(row[2:9]) == (rec, m.nq, m.nv, mc, v[0], v[1], g1_tape.layout(m)["flags"][0]), (v, row)
         lib.dk_launch_info.argtypes = [ctypes.c_int, ctypes.c_void_p]
         lib.dk_last_slots.argtypes = [ctypes.c_void_p]
@@ -1724,7 +1737,7 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
         if terrain is not None:
             targets["rays"] = f"dk_rays_{key[:8]}"
             jax.ffi.register_ffi_target(targets["rays"], jax.ffi.pycapsule(lib.DkTerrainRays), platform="CUDA")
-            lib_units = [_tag(v) for v in VARIANTS] + ([FWD_UNIT] if split else [])
+            lib_units = [_tag(v) for v in variants] + ([FWD_UNIT] if split else [])
             for u in lib_units:
                 getattr(lib, f"{u}_set_terrain").argtypes = [ctypes.c_int, ctypes.c_void_p]
         torso = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, com) if com else -1
@@ -1753,11 +1766,11 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
                     noslip_pairs=list(nsp) if nsp is not None else None,
                     capacity_diag=bool(capacity_diag), info_words=6 if capacity_diag else 4,
                     terrain_units=lib_units if terrain is not None else None,
-                    sizeof_sim=int(sz[0, 0]), sizeof_adj={_tag(v): int(r[1]) for v, r in zip(VARIANTS, sz)},
-                    variants=[list(v) for v in VARIANTS], timestep=float(m.opt.timestep), torso_id=int(torso),
+                    sizeof_sim=int(sz[0, 0]), sizeof_adj={_tag(v): int(r[1]) for v, r in zip(variants, sz)},
+                    variants=[list(v) for v in variants], timestep=float(m.opt.timestep), torso_id=int(torso),
                     foot_pairs=[int(p) for p in fp], consts_sha256=chash,
                     arch_flags=dict(forward=fwd_flags, adjoint=adj_flags), forward_defines=fwd_defines,
-                    forward_unit=FWD_UNIT if split else _tag(FWD_VARIANT),
+                    forward_unit=plan["forward_unit"],
                     forward="fused" if "-DDK_SPLIT=0" in fwd_defines else "split")
         if unit_arch or arch in cuda.N7_VIRTUAL:
             info["front_end"] = {k: cuda.nvvm_version(cuda.virtual_arch(u, arch) or "compute_" + arch[3:])
@@ -1892,6 +1905,13 @@ def tape_bytes(nworld, substeps=SUBSTEPS, steps=1):
 def _check(name, x, shape):
     if x.dtype != np.float32 or tuple(x.shape) != tuple(shape):
         raise TypeError(f"nablaengine.jax_ffi: {name} must be float32 {tuple(shape)}, got {x.dtype} {tuple(x.shape)}")
+
+
+def _check_variant(clamp_kv, normal):
+    built = init()["variants"]
+    if [int(clamp_kv), int(normal)] not in built:
+        raise ValueError(f"nablaengine.jax_ffi: no adjoint variant clamp_kv={clamp_kv} normal={normal} in this library "
+                         f"({built})")
 
 
 def _forest_kin():
@@ -2149,8 +2169,7 @@ def backward(tape, friction, com, g_qpos, g_qvel, *, substeps=SUBSTEPS, clamp_kv
     for name, x, shape in (("tape", tape, (B, substeps * lib["rec_words"])), ("friction", friction, (B,)),
                            ("com", com, (B, _com_words())), ("g_qpos", g_qpos, (B, nq)), ("g_qvel", g_qvel, (B, nv))):
         _check(name, x, shape)
-    if (int(clamp_kv), int(normal)) not in VARIANTS:
-        raise ValueError(f"nablaengine.jax_ffi: no adjoint variant clamp_kv={clamp_kv} normal={normal}")
+    _check_variant(clamp_kv, normal)
     soft = _soft(clamp_kv, clamp_soft)
     sur = _sur(cone_mu, impulse_clip)
     _sur_lib(lib, sur)
@@ -2236,8 +2255,7 @@ def _backward_act(lib, tape, friction, com, g_qpos, g_qvel, substeps, clamp_kv, 
                            ("com", com, (B, _com_words())), ("g_qpos", g_qpos, (B, nq)), ("g_qvel", g_qvel, (B, nv)),
                            ("act", act, (B, aw)), ("g_act", g_act, (B, aw))):
         _check(name, x, shape)
-    if (int(clamp_kv), int(normal)) not in VARIANTS:
-        raise ValueError(f"nablaengine.jax_ffi: no adjoint variant clamp_kv={clamp_kv} normal={normal}")
+    _check_variant(clamp_kv, normal)
     f32 = jnp.float32
     outs = [jax.ShapeDtypeStruct((B, nq), f32), jax.ShapeDtypeStruct((B, nv), f32), jax.ShapeDtypeStruct((B, nu), f32),
             jax.ShapeDtypeStruct((B,), jnp.int32), jax.ShapeDtypeStruct((B, aw), f32)]
@@ -2255,8 +2273,7 @@ def make_step(iterations=ITERATIONS, substeps=SUBSTEPS, clamp_kv=CLAMP_KV, norma
     after another one is selected. kinematics=True: -> (qpos', qvel', warm', qpos_n, xpos, xquat,
     cvel, subtree_com), the output state's kinematics in the same call and the same VJP. cone_mu, impulse_clip: the
     contact-gradient surrogates of the backward (backward(); a contact_surrogate build)."""
-    if (int(clamp_kv), int(normal)) not in VARIANTS:
-        raise ValueError(f"nablaengine.jax_ffi: no adjoint variant clamp_kv={clamp_kv} normal={normal}")
+    _check_variant(clamp_kv, normal)
     gd = float(np.float32(grad_decay))
     if not np.isfinite(gd):
         raise ValueError(f"nablaengine.jax_ffi: grad_decay must be finite, got {grad_decay}")
@@ -2440,12 +2457,12 @@ def remat_policy(*extra_names):
 def launch_info(device=0):
     """{variant tag: {smem, worlds_per_sm}}: k_adjoint's launch on the CUDA device ordinal (adjoint.adj_launch_smem,
     set at the device's first call; zeros before)."""
-    init()
-    o = np.zeros(2 * len(VARIANTS), np.int64)
+    tags = [_tag(v) for v in init()["variants"]]
+    o = np.zeros(2 * len(tags), np.int64)
     rc = _STATE["lib"].dk_launch_info(int(device), ctypes.c_void_p(o.ctypes.data))
     if rc:
         raise RuntimeError(f"nablaengine.jax_ffi: dk_launch_info failed ({rc})")
-    return {_tag(v): dict(smem=int(o[2 * i]), worlds_per_sm=int(o[2 * i + 1])) for i, v in enumerate(VARIANTS)}
+    return {t: dict(smem=int(o[2 * i]), worlds_per_sm=int(o[2 * i + 1])) for i, t in enumerate(tags)}
 
 
 def diagnostics(*deps, reset=True):
