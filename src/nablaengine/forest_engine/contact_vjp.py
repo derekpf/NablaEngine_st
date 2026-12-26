@@ -240,6 +240,8 @@ __device__ __noinline__ void cg_pre(Adj& s, int lane) {
 }
 """
 
+# (the pre-pass's own: it does not read the record)
+REC_DECL = "#if CC_COOP_ON\n      CyRec crec;\n      crec.kind = -1;\n#endif\n"
 _GEOM_HEAD = "  for (int g = lane; g < NGEOMC; g += 32) {  // geom_poses (step.py)\n"
 
 
@@ -302,6 +304,7 @@ def engine(src, spec, m):
     extra = re.findall(r"float\* (\w+)", src[j + len(sig) + len(", float* cgx"):k])
     has_pp = "pp" in extra
     has_mg = "mg" in extra
+    coop = "CC_REC_PARAM" in src[j:k]  # (forest_engine.ccd_coop's record of a box-box contact)
     calls = src.count("adj_contact_one(s, c, pair, slot, zone, cw, dbg")
     if calls != 1:
         raise RuntimeError(f"contact_vjp: adj_contact_one's calls ({calls})")
@@ -373,9 +376,9 @@ def engine(src, spec, m):
                "#endif\n" + red, 1, "adj_contacts' batch end")
     pre = (PRE.replace("@GEOM_POSES@", _geom_poses(src)).replace("@PAIR_SLOT@", _pair_slot(src))
            .replace("@ROW0@", _row_line(src))
-           .replace("@PP_DECL@", "".join(f"      float {x}_[8] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};\n"
-                                         for x in extra).rstrip("\n"))
-           .replace("@PP_ARG@", "".join(f", {x}_" for x in extra)))
+           .replace("@PP_DECL@", ("".join(f"      float {x}_[8] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};\n"
+                                          for x in extra) + (REC_DECL if coop else "")).rstrip("\n"))
+           .replace("@PP_ARG@", "".join(f", {x}_" for x in extra) + (" CC_REC_ARG" if coop else "")))
     lim = "template <bool DBG>\n__device__ __noinline__ void adj_contacts(Adj& s, int lane, float* dbg_in) {"
     src = _sub(src, lim, lim, 1, "adj_contacts' head")
     ps = "  adj_poses(s, lane);  // A3: poses and channel 1\n  APROF(APROF_POSES);\n"
