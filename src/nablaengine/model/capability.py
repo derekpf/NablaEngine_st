@@ -425,7 +425,7 @@ def check_forest(m, foot_pairs=None, com_body=None):
     equality constraints, which H25e checks, and the fixed tendons, which H25t checks: forest_engine.equality /
     tendon), T1-T16 for the
     forest engine's own requirements on structure, actuators, geoms, integrator, options, contact margins, contact
-    supports, solref forms, the elliptic cone, unmodeled fields and disable flags, and T0 for an assumption of
+    supports, solref forms, the elliptic cone, unmodeled fields, disable and enable flags, and T0 for an assumption of
     its constant packing (forest_engine.source / step) that the explicit checks do not name. com_body: the body that
     takes the per-world COM offset (None: none, the forest engine's default). Unlike check()'s scopes, physics fields
     the forest engine does not model are checked only where listed here."""
@@ -590,8 +590,10 @@ def check_forest(m, foot_pairs=None, com_body=None):
         (D.mjDSBL_CONTACT, m.npair), (D.mjDSBL_CONSTRAINT, m.npair or limits or floss), (D.mjDSBL_LIMIT, limits),
         (D.mjDSBL_FRICTIONLOSS, floss), (D.mjDSBL_SPRING, np.any(m.jnt_stiffness)),
         (D.mjDSBL_DAMPER, np.any(m.dof_damping)), (D.mjDSBL_CLAMPCTRL, ctrl)) if m.opt.disableflags & int(flag) and has]
+    unread += _bits(int(m.opt.enableflags) & ~_mask(ENABLE_OK + (E.mjENBL_OVERRIDE,)), E)
     add("T16", not unread, "no disable flag of contacts, joint limits, joint friction, springs or dampers, or ctrl "
-        "clamping that the model has (nablaengine.envs.convert.to_engine removes what they disable)", unread)
+        "clamping that the model has (nablaengine.envs.convert.to_engine removes what they disable), no enable flag "
+        "that changes the physics (sleeping, the exact diagonal; the contact override: T13)", unread)
     tendon = load("nablaengine.forest_engine", FOREST, "tendon")
     tbad = tendon.check(m)
     spatial = [t for t, why in tbad if why.startswith("spatial")]

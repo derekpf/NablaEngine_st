@@ -334,7 +334,8 @@ __device__ __forceinline__ void soft_distance_vjp(const Adj& s, int b1, int b2, 
 }
 #if CC_COOP_ON
 // whether a box pair's contact at p with distance d is at the deepest points of the two, those of the final EPA face
-// rec, whose unit normal is n; else it is one of the clipped faces' points, which slide along them as the boxes move
+// rec, whose unit normal is n; else it is one of the clipped faces' points, which slide along them as the boxes move,
+// or too shallow for the normal's sign
 __device__ __noinline__ bool soft_deepest(const Adj& s, int pair, const CyRec& rec, float d, const float* p, float* n) {
   const int g1 = PG1(pair), g2 = PG2(pair);
   float x[2][3][3], m[3][3], u[3], v[3], o[3], mid[3] = {0.f, 0.f, 0.f};  // the face's vertices per box, about p
@@ -361,7 +362,7 @@ __device__ __noinline__ bool soft_deepest(const Adj& s, int pair, const CyRec& r
   }
   for (int t = 0; t < 3; t++) n[t] /= h < 0.f ? -size : size;
   const float tol = 1e-5f * (c_grbound[g1] + c_grbound[g2]);
-  return fabsf(fabsf(h) * size + d) < tol && dot3(mid, mid) < tol * tol;
+  return d < -tol && fabsf(fabsf(h) * size + d) < tol && dot3(mid, mid) < tol * tol;
 }
 #endif
 

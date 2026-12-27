@@ -9,8 +9,10 @@ width; their points and frames are constants (contact_stop_grad) and their dista
 collision_grad_clip_wrt_med: the geoms' cotangents from the distances' derivatives, scaled per geom; and, with moving
 contact points and frames (clip_exact; also on BOXES, contacts between bodies and with the world's box and capsule),
 from MuJoCo C's step with the geom moved on its body.
-Precontact on boxes just apart: BOXES, whose first pair is a sphere and a box, and TURNED, 8 contacts without native
-CCD. TURNED with native CCD, a corner, an edge or a face on the table: the gradient of the distance alone
+Precontact on boxes just apart: BOXES, whose first pair is a sphere and a box, with its box's mass a parameter, a
+world at a time; and
+CULLED, 8 contacts without native CCD, next to a pair of boxes that touch and have no precontact rows (max_geom_pairs).
+TURNED with native CCD, a corner, an edge or a face on the table: the gradient of the distance alone
 (contact_stop_grad), which skips the replay of a contact at the boxes' deepest points, against the one with every
 contact replayed.
 Prints each option set's relative gradient error per world (qpos in tangent coordinates, qvel, ctrl), how far the options
@@ -22,6 +24,7 @@ several to a lane) change it.
   python scripts/forest/soft_adjoint_check.py [--worlds 16]
 """
 import argparse
+import functools
 import sys
 from pathlib import Path
 
@@ -93,6 +96,14 @@ TURNED = """
   <contact><pair geom1="table" geom2="box"/></contact>
 </mujoco>
 """  # (8 contacts)
+CULLED = TURNED.replace("</worldbody>", """
+    <geom name="side" type="box" size="0.1 0.1 0.05" pos="1 0 0" contype="0"/>
+    <body name="tilted" pos="1 0 0"><freejoint/>
+      <geom name="tilted" type="box" size="0.1 0.1 0.05" mass="0.3" contype="0"/></body>
+    <geom name="wedge" type="mesh" mesh="wedge" pos="0 5 0" contype="0"/>
+  </worldbody>
+  <asset><mesh name="wedge" vertex="0 0 0 0.1 0 0 0 0.1 0 0 0 0.1"/></asset>""").replace(
+      "</contact>", '<pair name="culled" geom1="side" geom2="tilted"/><pair geom1="wedge" geom2="box"/></contact>')
 SMOOTH = dict(stickslip=0.1, liftoff=0.3, limit=0.5, frictionloss=0.5)
 PRECONTACT = dict(precontact_solimp=(0.1, 0.6, 0.1, 0.3, 3.0))
 OPTIONS = {"stop_grad": {}, "stickslip": dict(stickslip=0.1), "liftoff": dict(liftoff=0.3), "limit": dict(limit=0.5),
@@ -119,7 +130,7 @@ def impedance(solref, solimp, pos, h):
 
 
 class Reference:
-    def __init__(self, m, q, v, u, opt):
+    def __init__(self, m, q, v, u, opt, culled=()):  # (culled: the pairs without precontact rows)
         self.m, self.q, self.v, self.u, self.opt = m, q, v, u, opt
         self.d = mujoco.MjData(m)
         mujoco.mj_resetData(m, self.d)
@@ -130,6 +141,7 @@ class Reference:
         width = self.solimp[2] if self.solimp else 0.0
         wide = m.__copy__()
         wide.pair_margin[:] = width
+        wide.pair_margin[list(culled)] = 0.0
         dw = mujoco.MjData(wide)
         dw.qpos[:] = q
         mujoco.mj_forward(wide, dw)
@@ -415,12 +427,14 @@ def main():
     n = p.parse_args().worlds
     import jax.numpy as jnp
     from nablaengine import engines, jax_ffi, soft_adjoint
-    from nablaengine.forest_engine import ccd_coop
+    from nablaengine.forest_engine import ccd_coop, precontact
+    from nablaengine.params import PhysicsParams
+    init = functools.partial(jax_ffi.init, foot_pairs=[], variants=[soft_adjoint.VARIANT])
     m = mujoco.MjModel.from_xml_string(SCENE)
     engines.prefer_forest(m)
     q, v, u = states(m, n)
     f = lambda x: jnp.asarray(x, jnp.float32)
-    jax_ffi.init(model=m, foot_pairs=[])
+    init(model=m)
     one, com = jnp.ones(n, jnp.float32), jnp.zeros((n, jax_ffi._com_words()), jnp.float32)
     tape = jax_ffi.forward(f(q), f(v), f(0 * v), f(u), one, com, iterations=50, substeps=1, tape=True)[4]
     rng = np.random.default_rng(1)
@@ -465,7 +479,7 @@ def main():
     print(f"{S} substeps    difference from one by one {err:.1e}")
     m = mujoco.MjModel.from_xml_string(MANY)
     engines.prefer_forest(m)
-    jax_ffi.init(model=m, foot_pairs=[])
+    init(model=m)
     ahead = lambda x: f(np.pad(x, ((0, 0), (SPARE, 0))))
     com = jnp.zeros((n, jax_ffi._com_words()), jnp.float32)
     tape = jax_ffi.forward(ahead(q), ahead(v), ahead(0 * v), f(u), one, com, iterations=50, substeps=S, tape=True)[4]
@@ -478,7 +492,7 @@ def main():
     m = mujoco.MjModel.from_xml_string(BOXES)
     engines.prefer_forest(m)
     q, v, u = box_states(m, n)
-    jax_ffi.init(model=m, foot_pairs=[])
+    init(model=m)
     com = jnp.zeros((n, jax_ffi._com_words()), jnp.float32)
     tape = jax_ffi.forward(f(q), f(v), f(0 * v), f(u), one, com, iterations=50, substeps=1, tape=True)[4]
     wq, wv = rng.normal(size=m.nq), rng.normal(size=m.nv)
@@ -486,27 +500,38 @@ def main():
     for k in (1e9, 0.5):
         g = adj.backward(tape, one, com, gq, gv, hard_rows, substeps=1, collision_grad_clip_wrt_med=k)[0]
         failed |= report(f"boxes k={k:g}", m, q, g, clip_exact(m, q, v, u, wq, wv, k))
-    turned = mujoco.MjModel.from_xml_string(TURNED)
-    tilted = np.tile(turned.qpos0, (n, 1))
-    tilted[:, 3:] += rng.normal(0, 1e-3, (n, 4))
-    tilted[:, 3:] /= np.linalg.norm(tilted[:, 3:], axis=1, keepdims=True)
-    soft = soft_adjoint.softening(**PRECONTACT)
-    for name, m, q in (("boxes apart", m, lifted(m, q)), ("8 contacts", turned, lifted(turned, tilted))):
+    turned = mujoco.MjModel.from_xml_string(CULLED)
+    q2 = lifted(turned, np.tile(turned.qpos0, (n, 1)))
+    q2[:, 3:7] += rng.normal(0, 1e-3, (n, 4))
+    q2[:, 3:7] /= np.linalg.norm(q2[:, 3:7], axis=1, keepdims=True)
+    # (the second box on an edge, 0.4 mm deep: the impedance's second derivative jumps at 0.5, half the solimp's width)
+    a = rng.uniform(0.25, 0.35, n)
+    q2[:, 9] = 0.05 + 0.05 * np.cos(a) + 0.1 * np.sin(a) - 4e-4
+    q2[:, 10], q2[:, 12] = np.cos(a / 2), np.sin(a / 2)
+    soft, mass = soft_adjoint.softening(**PRECONTACT), dict(com_body="box", params=PhysicsParams(("torso_mass",)))
+    memory = precontact.MEMORY
+    for name, m, q, build, cull, culled in (("boxes apart", m, lifted(m, q), mass, {}, ()),
+                                            ("8 contacts", turned, q2, {}, dict(max_geom_pairs=1),
+                                             (turned.pair("culled").id,))):
         engines.prefer_forest(m)
+        precontact.MEMORY = 1 if build else memory  # (1: the worlds are collided one by one)
         v, u = rng.normal(0, 0.05, (n, m.nv)), np.zeros((n, 0))
-        jax_ffi.init(model=m, foot_pairs=[])
-        com = jnp.zeros((n, jax_ffi._com_words()), jnp.float32)
+        layout = init(model=m, **build)["com_layout"]
+        com = np.zeros((n, jax_ffi._com_words()), np.float32)
+        if build:
+            com[:, layout["params.torso_mass"][0]] = m.body("box").mass[0]
         tape = jax_ffi.forward(f(q), f(v), f(0 * v), f(u), one, com, iterations=50, substeps=1, tape=True)[4]
         wq, wv = rng.normal(size=m.nq), rng.normal(size=m.nv)
-        g = soft_adjoint.SoftAdjoint(m, precontact=True).backward(
+        g = soft_adjoint.SoftAdjoint(m, precontact=True, params=build.get("params"), **cull).backward(
             tape, one, com, f(np.tile(wq, (n, 1))), f(np.tile(wv, (n, 1))), soft, substeps=1, contact_stop_grad=True)[0]
-        failed |= report(name, m, q, g, [Reference(m, *x, PRECONTACT).gradient(wq, wv)[0] for x in zip(q, v, u)])
+        refs = [Reference(m, *x, PRECONTACT, culled) for x in zip(q, v, u)]
+        failed |= report(name, m, q, g, [r.gradient(wq, wv)[0] for r in refs])
     # (a second free body: the box pairs of a model with one take another routine)
     ball = '<body pos="0 1 0"><freejoint/><geom size="0.1" contype="0"/></body>'
     m = mujoco.MjModel.from_xml_string(
         TURNED.replace('<flag nativeccd="disable"/>', "").replace("</worldbody>", ball + "</worldbody>"))
     engines.prefer_forest(m)
-    jax_ffi.init(model=m, foot_pairs=[])
+    init(model=m)
     n, com = 1024, jnp.zeros((1024, jax_ffi._com_words()), jnp.float32)
     q, v, one = f(tumbled(m, n)), f(rng.normal(0, 0.05, (n, m.nv))), jnp.ones(n, jnp.float32)
     tape = jax_ffi.forward(q, v, 0 * v, f(np.zeros((n, 0))), one, com, iterations=50, substeps=1, tape=True)[4]

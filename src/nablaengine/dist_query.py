@@ -345,16 +345,17 @@ def jax_terrain_hooks(lib, prefixes, who="nablaengine.dist_query"):
         f = getattr(lib, f"{t}_set_terrain")
         f.argtypes = [ctypes.c_int, ctypes.c_void_p]
         fns.append(f)
-    jax_ffi._STATE.setdefault("terrain_hooks", []).extend(fns)
-    for d in jax.local_devices():
-        arrs = jax_ffi._TERRAIN.get((jax_ffi._STATE["info"]["key"], d.id))
-        if arrs is None:
-            continue
-        ptrs = (ctypes.c_void_p * len(arrs))(*[x.unsafe_buffer_pointer() for x in arrs])
-        for f in fns:
-            rc = f(int(d.local_hardware_id), ctypes.cast(ptrs, ctypes.c_void_p))
-            if rc:
-                raise RuntimeError(f"{who}: the terrain upload failed ({rc})")
+    with jax_ffi._LOCK:
+        jax_ffi._STATE.setdefault("terrain_hooks", []).extend(fns)
+        for d in jax.local_devices():
+            arrs = jax_ffi._TERRAIN.get((jax_ffi._STATE["info"]["key"], d.id))
+            if arrs is None:
+                continue
+            ptrs = (ctypes.c_void_p * len(arrs))(*[x.unsafe_buffer_pointer() for x in arrs])
+            for f in fns:
+                rc = f(int(d.local_hardware_id), ctypes.cast(ptrs, ctypes.c_void_p))
+                if rc:
+                    raise RuntimeError(f"{who}: the terrain upload failed ({rc})")
 
 
 def torch_terrain_hooks(lib, prefixes, who="nablaengine.dist_query"):

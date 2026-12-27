@@ -1425,24 +1425,33 @@ __device__ __forceinline__ bool cv_defer(S&, int) { return false; }
 template <class S>
 __device__ void sort_contacts(S& s, int lane) {
   const int n = min(s.ncon, MAXCON);
-  int key[CPL], rank[CPL], pr[CPL], dm[CPL];
-  unsigned char sl[CPL];
-  float mu[CPL], ds[CPL], ps[CPL][3], fr[CPL][9];
+  int key[CPL], rank[CPL];
+  bool moved = false;
 #pragma unroll
   for (int h = 0; h < CPL; h++) {
     const int c = lane + 32 * h;
     key[h] = c < n ? (s.con_pair[c] << 5 | s.con_slot[c]) : 0x7fffffff;
     rank[h] = 0;
-    if (c < n) {
-      pr[h] = s.con_pair[c]; sl[h] = s.con_slot[c]; dm[h] = s.con_dim[c]; mu[h] = s.con_mu[c]; ds[h] = s.con_dist[c];
-      for (int k = 0; k < 3; k++) ps[h][k] = s.con_pos[c][k];
-      for (int k = 0; k < 9; k++) fr[h][k] = s.con_frame[c][k];
-    }
   }
   for (int j = 0; j < n; j++) {
     const int kj = s.con_pair[j] << 5 | s.con_slot[j];
 #pragma unroll
     for (int h = 0; h < CPL; h++) rank[h] += (kj < key[h] || (kj == key[h] && j < lane + 32 * h)) ? 1 : 0;
+  }
+#pragma unroll
+  for (int h = 0; h < CPL; h++) moved |= lane + 32 * h < n && rank[h] != lane + 32 * h;
+  if (!__any_sync(0xffffffffu, moved)) return;
+  int pr[CPL], dm[CPL];
+  unsigned char sl[CPL];
+  float mu[CPL], ds[CPL], ps[CPL][3], fr[CPL][9];
+#pragma unroll
+  for (int h = 0; h < CPL; h++) {
+    const int c = lane + 32 * h;
+    if (c < n) {
+      pr[h] = s.con_pair[c]; sl[h] = s.con_slot[c]; dm[h] = s.con_dim[c]; mu[h] = s.con_mu[c]; ds[h] = s.con_dist[c];
+      for (int k = 0; k < 3; k++) ps[h][k] = s.con_pos[c][k];
+      for (int k = 0; k < 9; k++) fr[h][k] = s.con_frame[c][k];
+    }
   }
   __syncwarp();
 #pragma unroll

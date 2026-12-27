@@ -46,7 +46,7 @@ extern "C" int pre_launch(cudaStream_t st, int nw, int nsub, const float* tape, 
                           float* table, void* scratch) {
   return pre_run(st, nw, nsub, tape, com, soft, table, scratch);
 }
-extern "C" size_t pre_scratch(size_t records) { return pre_bytes(records); }
+extern "C" size_t pre_scratch(int nw, int nsub) { return pre_bytes(nw, nsub); }
 """
 
 FFI = r"""
@@ -73,7 +73,7 @@ extern "C" int clip_apply(cudaStream_t, int, int, int, const float*, const float
 extern "C" int clip_total(cudaStream_t, int, int, const float*, const int*, float*, int*);
 #if PRE_WORDS
 extern "C" int pre_upload(const float*, cudaStream_t);
-extern "C" size_t pre_scratch(size_t);
+extern "C" size_t pre_scratch(int, int);
 extern "C" int pre_launch(cudaStream_t, int, int, const float*, const float*, const float*, float*, void*);
 #endif
 
@@ -136,7 +136,7 @@ static ffi::Error backward_impl(cudaStream_t st, ffi::ScratchAllocator scratch, 
   const ffi::Error no_memory = ffi::Error::Internal("nablaengine.soft_adjoint: no scratch memory");
   float* table = nullptr;
 #if PRE_WORDS
-  float* const work = allocate(pre_scratch((size_t)B * substeps));
+  float* const work = allocate(pre_scratch((int)B, substeps));
   if (!work || !(table = allocate((size_t)B * substeps * PRE_WORDS * sizeof(float)))) return no_memory;
   if (int rc = pre_launch(st, (int)B, substeps, tape.typed_data(), com.typed_data(), soft.typed_data(), table, work))
     return cuda_error(rc, "k_precontact launch");
@@ -209,14 +209,14 @@ def library_sources(m, *, com_body=None, params=None, terrain=None, max_contacts
         pre.check(m, terrain)
         wide = pre.widened(m)
         engines.prefer_forest(wide)
-        e = dist_query.engine_text(wide, [], None, who="nablaengine.soft_adjoint", **kw)
+        e = dist_query.engine_text(wide, [], com_body, who="nablaengine.soft_adjoint", **kw)
         cull = (max_geom_pairs, max_contact_points)
         table = pre.capacity(m, *cull)[1]
         faces = int(re.search(r"#define MAXCON (\d+)", e["engine"]).group(1)) if pre.has_faces(m) else 0
         engine = pre.core_faces(pre.run_time_width(e["engine"]), faces)
         words = soft_adjoint.table_words(table, faces)
         units[PRE_UNIT] = (PRECONTACT.replace("@LOAD_CONSTS@", e["load"])
-                           .replace("@ENGINE@", engine + pre.kernel(wide, *cull, faces=faces)))
+                           .replace("@ENGINE@", engine + pre.kernel(m, *cull, faces=faces)))
         consts.append(e["consts"])
         defines[PRE_UNIT] = cuda.forest_hold_defines(arch, units[PRE_UNIT], [])
         units[adj] = soft_adjoint.apply(base[adj], table, faces)

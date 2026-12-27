@@ -80,7 +80,7 @@ terrain object slots, parameters) after the COM offset.
 
 Neither engine takes ball joints, more than 128 bodies or dofs, condim 6 (rolling friction), surface velocities or
 adhesion of geoms, delay, damping or armature of actuators, higher-order springs or dampers (T15), disable flags
-of physics that the model has, unless `envs.convert` made it (T16), or height fields as
+of physics that the model has, unless `envs.convert` made it, sleeping or the exact diagonal (T16), or height fields as
 contact pair geoms. For condim 6, `envs.convert.to_engine(condim6_to=3)` converts the pairs to condim 3 explicitly (with a
 warning). Height fields go through a terrain build ([terrain.md](terrain.md)), or
 `envs.convert.to_engine(drop_types=(mjGEOM_HFIELD,))` drops their pairs where they are decoration. `to_engine` freezes
