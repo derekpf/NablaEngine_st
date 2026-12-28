@@ -2021,7 +2021,8 @@ def contact_table(con, substeps=None):
     -1 past the world's contacts; a terrain build's virtual pairs from info["npair"] on), dist, pos (world), normal
     (world, the contact frame's first axis); with the forces also force (world; on the pair's second geom in the
     engine's geom order, the normal pointing from the first geom to the second) and force_normal (>= 0); with
-    contact_frame tangent1, tangent2 (= normal x tangent1) and force_t1, force_t2 (the force's components along them);
+    contact_frame tangent1, tangent2 (= normal x tangent1) and force_t1, force_t2 (the force's components along them),
+    in a model with condim-4 pairs also torsion (the torque about the normal);
     in a terrain build element (-1: a model pair; else the terrain element, see docs/api.md); with foot_wrench
     foot_force, foot_moment (B, substeps, nfoot, 3) and foot_fn_max (B, nfoot); with foot_normal foot_side,
     toe_weight, foot_normal, and in a TerrainConfig(terrain_sand=True) build also sand_k, foot_normal_split,

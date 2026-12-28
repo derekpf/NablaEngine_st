@@ -235,7 +235,7 @@ c = jax_ffi.contact_table(con)       # dict of arrays; torch_ffi.contact_table g
 |---|---|---|
 | `contact_forces` | `False`, `True` = `"last"`, `"substeps"` | contact table with forces (12 words per contact) for the last substep, or one per substep |
 | `foot_wrench` | `None`, `True` (the G1's ankle-roll links), or 1-8 body names / ids | per substep and foot: summed contact force and moment; per step: largest total normal force |
-| `contact_frame` | `False`, `True` | 3 more words per contact: the frame's first tangent `t1` |
+| `contact_frame` | `False`, `True` | 3 more words per contact: the frame's first tangent `t1`; in a model with condim-4 pairs a fourth: the torque about the normal |
 
 The forces are MuJoCo's `mj_contactForce` at the end of each substep's solve, in world coordinates. The options change
 no state, tape or gradient (bitwise). The forest engine's default build already holds the last substep's 12-word
@@ -243,11 +243,12 @@ table. `EnginePhysics(..., contacts=True)` makes `.step` return the output too.
 
 Per-contact words: `pair` (contact pair id, -1 past the world's contacts), `dist` (signed distance; on a pair with a
 margin (experimental, forest engine) dist - margin), `pos`, `normal` (from the pair's first geom to its second),
-`force` (on the second geom), `force_normal`, `tangent1` (with `contact_frame`), `element` (terrain builds).
+`force` (on the second geom), `force_normal`, `tangent1` (with `contact_frame`), `element` (terrain builds), `torsion`
+(with `contact_frame`, condim-4 pairs).
 `contact_table(con, substeps=None)` decodes them into arrays `(B, maxcon, ...)` or `(B, substeps, maxcon, ...)` with
 keys `valid`, `pair`, `dist`, `pos`, `normal`, `force`, `force_normal`; with `contact_frame` also `tangent1`,
-`tangent2`, `force_t1`, `force_t2`; with `foot_wrench` also `foot_force`, `foot_moment` (B, substeps, nfoot, 3) and
-`foot_fn_max`, `foot_fnet_max`, `foot_fup_max` (B, nfoot). `contact_forces.pair_geoms(m, foot_pairs, terrain)` maps
+`tangent2`, `force_t1`, `force_t2` and `torsion`; with `foot_wrench` also `foot_force`, `foot_moment` (B, substeps,
+nfoot, 3) and `foot_fn_max`, `foot_fnet_max`, `foot_fup_max` (B, nfoot). `contact_forces.pair_geoms(m, foot_pairs, terrain)` maps
 pair ids to geoms. The tangents follow MuJoCo's frame convention (plane-capsule contacts use the capsule axis; use
 `contact_frame=True` to get it). The foot moment is about the foot body's origin.
 

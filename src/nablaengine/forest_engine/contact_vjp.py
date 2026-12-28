@@ -245,22 +245,6 @@ REC_DECL = "#if CC_COOP_ON\n      CyRec crec;\n      crec.kind = -1;\n#endif\n"
 _GEOM_HEAD = "  for (int g = lane; g < NGEOMC; g += 32) {  // geom_poses (step.py)\n"
 
 
-def _pair_slot(src):
-    i = src.index("void adj_contacts(Adj& s, int lane, float* dbg_in) {")
-    a = "    const unsigned e = on ? s.con[c] : 0u;\n"
-    j = src.index(a, i) + len(a)
-    k = src.index("    const unsigned b3 = __ballot_sync(0xffffffffu, dim >= 3);\n", j)
-    out = src[j:k].rstrip("\n")
-    if "const int pair = " not in out or "dim = " not in out:
-        raise RuntimeError("contact_vjp: adj_contacts' pair / slot lines")
-    return out
-
-
-def _row_line(src):
-    from nablaengine.forest_engine import adjoint
-    return adjoint.contact_row_line(src)
-
-
 def _geom_poses(src):
     i = src.index("void adj_contacts(Adj& s, int lane, float* dbg_in) {")
     j = src.index(_GEOM_HEAD, i)
@@ -374,8 +358,9 @@ def engine(src, spec, m):
                "      }\n"
                "    }\n"
                "#endif\n" + red, 1, "adj_contacts' batch end")
-    pre = (PRE.replace("@GEOM_POSES@", _geom_poses(src)).replace("@PAIR_SLOT@", _pair_slot(src))
-           .replace("@ROW0@", _row_line(src))
+    from nablaengine.forest_engine import adjoint
+    pre = (PRE.replace("@GEOM_POSES@", _geom_poses(src)).replace("@PAIR_SLOT@", adjoint.contact_pair_lines(src))
+           .replace("@ROW0@", adjoint.contact_row_line(src))
            .replace("@PP_DECL@", ("".join(f"      float {x}_[8] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};\n"
                                           for x in extra) + (REC_DECL if coop else "")).rstrip("\n"))
            .replace("@PP_ARG@", "".join(f", {x}_" for x in extra) + (" CC_REC_ARG" if coop else "")))

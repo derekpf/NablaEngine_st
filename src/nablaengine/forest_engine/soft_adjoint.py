@@ -442,7 +442,7 @@ __device__ __noinline__ void soft_replay(Adj& s, SoftReplay* geo, int lane) {
   for (int c = lane; c < ncon; c += 32) {
     const bool on = true;  // (the selection's)
     const unsigned e = s.con[c];
-    const int pair = e & 0xFFFFu, slot = e >> 16;
+@PAIR@
 @USE@
     if (!use) continue;
     SoftReplay& o = geo[c >> 5];
@@ -882,7 +882,7 @@ def apply(unit, maxcon, faces=0):
              f"#define SOFT_TABLE_WORDS {table_words(maxcon, faces)}\n#define SOFT_FACE_WORDS {FACE_WORDS}\n"
              f"#define SOFT_FACES {table_words(maxcon) if faces else 0}  // the EPA faces' offset (0: none)\n")
     shared = (REPLAY.replace("@MEMBERS@", members).replace("@POSES@", poses.rstrip("\n"))
-              .replace("@USE@", use).replace("@REPLAY@", replay))
+              .replace("@PAIR@", adjoint.contact_pair_lines(unit)).replace("@USE@", use).replace("@REPLAY@", replay))
     hessian = (HESSIAN.replace("@FLOSS@", FLOSS_HESSIAN if floss else "").replace("@LIMIT_ROW@", limit_row)
                .replace("@ROW0@", row0).replace("@USE@", use))
     for key, expr in sol.items():

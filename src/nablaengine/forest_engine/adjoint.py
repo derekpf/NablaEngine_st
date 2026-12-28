@@ -1584,6 +1584,19 @@ def contact_row_line(src):
     return line[:line.index(";") + 1]
 
 
+def contact_pair_lines(src):
+    """adj_contacts' lines of a contact's pair, slot and dim, as the build's edits left them: a terrain contact's slot
+    also holds its element. For the passes over the tape's contacts outside adj_contacts (contact_vjp's cg_pre,
+    soft_adjoint's soft_replay)."""
+    i = src.index("void adj_contacts(Adj& s, ")
+    a = "    const unsigned e = on ? s.con[c] : 0u;\n"
+    j = src.index(a, i) + len(a)
+    lines = src[j:src.index("    const unsigned b3 = __ballot_sync(0xffffffffu, dim >= 3);\n", j)].rstrip("\n")
+    if "const int pair = " not in lines or "slot = " not in lines or "dim = " not in lines:
+        raise RuntimeError(f"adj_contacts' pair and slot lines: {lines!r}")
+    return lines
+
+
 def cuda_source(m, max_contacts=None, terrain=None, max_rows=None, params=None, motor=None, surrogate=False,
                 bam=None, noslip_pairs=None):
     """The device code of the forward and the adjoint as one compilation unit, with k_adjoint's launch helpers

@@ -133,7 +133,7 @@ def engine(src, spec):
 def host(src, spec):
     """The forest host kernels' text (host.KERNEL) with the contact table of spec."""
     _sub = _g1._sub
-    src = _sub(src, _g1._HOST_HEAD, _g1._HOST_FUNCS + _g1._HOST_HEAD, 1, "forest host functions")
+    src = _sub(src, _g1._HOST_HEAD, _g1.host_funcs(spec) + _g1._HOST_HEAD, 1, "forest host functions")
     src = _sub(src, _KSUB_LOOP, _KSUB_LOOP_NEW, 1, "forest k_substep's loop")
     src = _sub(src, _KSUB_WRITE, _KSUB_WRITE_NEW, 1, "forest k_substep's table")
     src = _sub(src, _PRE_WRITE, _PRE_WRITE_NEW, 1, "forest pre_world's table")

@@ -13,18 +13,19 @@ MAX_FEET = 8
 class Spec:
     """A build's contact-force options: mode ("last" / "substeps"), feet (body ids), frame (t1 words), terrain,
     foot_split (the foot and toe-weight words: the forest engine with foot_offset), foot_sand (the sand-fraction word:
-    foot_split with TerrainConfig.terrain_sand)."""
+    foot_split with TerrainConfig.terrain_sand), torsion (the torque about the normal: frame, a condim-4 pair)."""
     mode: str = "last"
     feet: tuple = ()
     frame: bool = False
     terrain: bool = False
     foot_split: bool = False
     foot_sand: bool = False
+    torsion: bool = False
 
     @property
     def con_words(self):
         return (CON_WORDS + (3 if self.frame else 0) + (1 if self.terrain else 0) + (2 if self.foot_split else 0)
-                + (1 if self.foot_sand else 0))
+                + (1 if self.foot_sand else 0) + (1 if self.torsion else 0))
 
     @property
     def plain(self):
@@ -48,6 +49,9 @@ class Spec:
             o += 2
         if self.foot_sand:
             lay["sand_k"] = (o, 1)
+            o += 1
+        if self.torsion:
+            lay["torsion"] = (o, 1)
         return lay
 
 
@@ -63,7 +67,7 @@ def as_spec(contact_forces=False, foot_wrench=None, contact_frame=False, terrain
     "last", "substeps"; foot_wrench: None / False, True (the G1's left_ankle_roll_link, right_ankle_roll_link) or body
     names / ids (needs m for names); contact_frame: the t1 words; terrain: a terrain build; foot_split: the foot and
     toe-weight words (the forest engine's foot_normal). foot_wrench, contact_frame and foot_split turn the forces on
-    ("last") when contact_forces is off."""
+    ("last") when contact_forces is off. With contact_frame a model m with condim-4 pairs gets the torsion word."""
     if contact_forces is True:
         mode = "last"
     elif not contact_forces:
@@ -99,7 +103,8 @@ def as_spec(contact_forces=False, foot_wrench=None, contact_frame=False, terrain
         return None
     if foot_sand and not (foot_split and terrain):
         raise ValueError("foot_sand: needs foot_split (foot_normal) in a terrain build")
-    return Spec(mode, feet, bool(contact_frame), bool(terrain), bool(foot_split), bool(foot_sand))
+    torsion = bool(contact_frame) and m is not None and bool((m.pair_dim[:m.npair] == 4).any())
+    return Spec(mode, feet, bool(contact_frame), bool(terrain), bool(foot_split), bool(foot_sand), torsion)
 
 
 _STRUCT_SIM = "struct Sim {\n"
@@ -218,6 +223,19 @@ __device__ __forceinline__ void cf_finish(float* tab, int ncon, const int* pair,
 
 """
 
+
+def host_funcs(spec):
+    """_HOST_FUNCS, with the torsion word where spec has it."""
+    src = _HOST_FUNCS
+    if spec.torsion:
+        word = f"o[{spec.layout()['torsion'][0]}]"
+        for a, b in (("    if (!v) for (int t = 8; t < 12; t++) o[t] = 0.f;\n",
+                      f"    if (!v) {word} = 0.f;  // (torsion)\n"),
+                     ("    o[11] = f0;\n", f"    {word} = tq;  // (torsion)\n")):
+            src = _sub(src, a, a + b, 1, "the torsion word")
+    return src
+
+
 _KSUB_LOOP = """  for (int k = 0; k < nsub; k++)
     substep(s, ctrl + (size_t)w * (NV - 6), iterations, lane, &nit,
             tape ? tape + ((size_t)w * nsub + k) * REC_WORDS : nullptr);
@@ -313,7 +331,7 @@ def engine(src, spec=None):
 
 def host(src, spec=None):
     """The host kernels' text (host.KERNEL) with the contact table's forces and the options of spec."""
-    src = _sub(src, _HOST_HEAD, _HOST_FUNCS + _HOST_HEAD, 1, "the host functions")
+    src = _sub(src, _HOST_HEAD, host_funcs(spec) + _HOST_HEAD, 1, "the host functions")
     src = _sub(src, _KSUB_LOOP, _KSUB_LOOP_NEW, 1, "k_substep's loop")
     src = _sub(src, _KSUB_WRITE, _KSUB_WRITE_NEW, 1, "k_substep's table")
     src = _sub(src, _PRE_PTR, _PRE_PTR_NEW, 1, "pre_world's pointer")
@@ -366,7 +384,8 @@ def decode(con, info, substeps=None, sand=None):
     nt = n if sub else 1
     if cf and n is not None and ncol != width(Spec(cf["mode"], tuple(cf["feet"]), cf["frame"], cf["terrain"],
                                                    bool(cf.get("foot_split", False)),
-                                                   bool(cf.get("foot_sand", False))), mc, n):
+                                                   bool(cf.get("foot_sand", False)), "torsion" in cf["con_layout"]),
+                                              mc, n):
         raise ValueError(f"a contact output of {ncol} words per world, not this build's for {n} substeps")
     c = con[:, :nt * mc * cw].reshape((B, nt, mc, cw) if sub else (B, mc, cw))
     out = dict(pair=c[..., 0], dist=c[..., 1], pos=c[..., 2:5], normal=c[..., 5:8])
@@ -383,6 +402,8 @@ def decode(con, info, substeps=None, sand=None):
         out["tangent2"] = _stack(t2, t1)
         out["force_t1"] = f[..., 0] * a0 + f[..., 1] * a1 + f[..., 2] * a2
         out["force_t2"] = f[..., 0] * t2[0] + f[..., 1] * t2[1] + f[..., 2] * t2[2]
+    if "torsion" in lay:
+        out["torsion"] = c[..., lay["torsion"][0]]
     if "element" in lay:
         out["element"] = c[..., lay["element"][0]]
     if "foot_side" in lay:
