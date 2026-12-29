@@ -198,6 +198,19 @@ band is 0 are hard and give the softness no gradient, so train it from a positiv
 | `soft_grad` | True | return `g_soft`; False (then None) saves its time |
 | `contact_stop_grad` | False | hold contact points and frames constant (the distance keeps its gradient) |
 | `collision_grad_clip_wrt_med` | 0.0 | MuJoCo Warp's clip: in each substep, a geom's pose cotangent from its contacts is scaled down to at most this times the median norm over the geoms of all worlds of the call; 0 is no clip |
+| `ctrl`, `iterations` | None, 10 | those of the step, for the timing terms |
+| `saltation_eps` | 1e-3 | meters: bounds the timing terms of grazing gaps |
+
+`SoftAdjoint(m, saltation=True)` adds the timing terms of contacts and joint limits that switch on or off, the saltation
+matrix's: a change of the state also moves the substep at which a gap crosses 0, which the gradient of a fixed sequence
+of contacts misses. A larger `saltation_eps` trades bias for variance: on Go1 and a LEAP hand 1e-2 gave the more
+accurate gradients over several control steps than the 1e-3 of arXiv 2612.17195. The terms compose with the softened
+rows. Sticking and slipping, a force that reaches 0 in a closed contact and friction loss need no term: the acceleration
+is continuous there and the gradient exact. The terms cost one pass over the tape and, for each gap that crossed 0, two
+small systems of the rows that it changes, from the tape's factor: more on hands, whose contacts chatter, than on legged
+robots.
+`forest_engine/saltation.py` has the derivation, `scripts/forest/saltation_check.py` checks each kind of switch against
+the forward.
 
 `max_geom_pairs` and `max_contact_points` cull the contacts that take precontact rows as MJX does; these contacts' points
 and frames are always constant. Limits: pyramidal cones; up to 64 dofs and bodies; not with foot pairs, actuator models,
