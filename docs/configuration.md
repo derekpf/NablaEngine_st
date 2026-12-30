@@ -43,7 +43,6 @@ knobs. There are two kinds of `DK_*` knobs:
 | `DK_ALLOW_UNSUPPORTED` | unset | comma-separated capability codes (or `all`) turned into warnings; the result is no longer MuJoCo's physics | yes, for the models it lets through |
 | `DK_DEFER_BOX` | `0` | forest: `1` computes box-box and capsule-box pairs in the deferred collision kernel | yes (contact order) |
 | `DK_ENVS_FK` | `auto` | PyTorch envs kinematics form: `batched`, `bodies`, `auto` | rounding |
-| `DK_GJK_MJ4` | `0` | `1`: MuJoCo Warp's newer GJK termination rule | only in degenerate GJK cases |
 | `DK_CCD_NT` | `1` | tangents per pass in the native-CCD contact VJP: 1, 2, 3 or 6; larger uses more local memory | n > 1: rounding |
 | `DK_MIDPHASE` (experimental) | `auto` | forest collision mid-phase: `auto` (models naming groups), `0`, `1` (node level), `2` (node and group level) | no |
 | `DK_FOREST_LATENCY` (experimental) | `0` | `1`: two warps per world for small batches (faster below a few hundred worlds, slower above); with mesh pairs `k_pre` collides them itself (V100, a hand with a mesh palm and a cube: forward -31% at 16 worlds) | no |

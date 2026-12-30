@@ -4,9 +4,10 @@
 #
 # --engine forest: the mjlab G1 through the forest engine ($DK_ENGINE=forest for every check: nablaengine.engines; the
 # tree engine's default COM-offset body) against the same MuJoCo Warp / truth gates: env, the control-step checks
-# (engine_step_check.py --engine forest, without --tape), the gradients, the robots (forest builds of the G1-class
-# robots), capability. The tree engine's binaries and terrain builds (ffi_bitwise / ffi, kinematics, terrain_*) are
-# left out. Default: the forest engine ($DK_ENGINE unset, auto or forest; --engine tree or DK_ENGINE=tree: the tree engine).
+# (engine_step_check.py --engine forest, without --tape), the gradients, the contacts found on large
+# boxes, the robots (forest builds of the G1-class robots), capability. The tree engine's binaries and terrain builds
+# (ffi_bitwise / ffi, kinematics, terrain_*) are left out. Default: the forest engine ($DK_ENGINE unset, auto or
+# forest; --engine tree or DK_ENGINE=tree: the tree engine).
 #
 # --quick (a few minutes on one GPU):
 #   env              scripts/env_check.py (versions, nvcc, the fixture model, a test kernel, JAX's devices)
@@ -15,6 +16,8 @@
 #                    outputs' digests (scripts/engine_step_check.py --select truth --gate)
 #   gradient_G0      the G0 group of mf_s0: the JAX interface's VJPs against the finite-difference truth
 #                    (scripts/gradient_check.py --groups G0)
+#   contacts_found   --engine forest: every contact of a box and a mesh with tables up to 40 m long
+#                    (scripts/collision/found_check.py)
 #   ffi_bitwise      the JAX interface bitwise against the check binaries for the interface default (clamp_kv 0,
 #                    normal 3) at 50 iterations, and its forward bitwise against this tree's engine_step_check.py
 #                    (scripts/jax_ffi_check.py --sections bitwise)
@@ -69,6 +72,7 @@ if [ "$ENGINE" = forest ]; then
       --check 256 --select truth --reps 0 --gate --out "$O/step_mf_s0.json"
     check gradient_G0 "$PY" scripts/gradient_check.py --engine forest --corpora mf_s0 --groups G0 \
       --out "$O/gradient_G0.json"
+    check contacts_found "$PY" scripts/collision/found_check.py
     check robots_apollo "$PY" scripts/robots/regress.py --robots apollo --grad 64 --python "$PY" \
       --out "$O/robots_apollo.json"
   else
@@ -81,6 +85,7 @@ if [ "$ENGINE" = forest ]; then
         --reps 0 --gate --out "$O/contacts_$c.json"
     done
     check gradient "$PY" scripts/gradient_check.py --engine forest --corpora mf_s0,mf_s1 --out "$O/gradient.json"
+    check contacts_found "$PY" scripts/collision/found_check.py
     check robots "$PY" scripts/robots/regress.py --grad 64 --python "$PY" --out "$O/robots.json"
   fi
 elif [ "$QUICK" = 1 ]; then

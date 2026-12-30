@@ -702,7 +702,6 @@ def apply(src, m, part="engine", damped=False):
     hooks += ellipsoid.hooks(m, part, "cyc_pair_f" if _ccd_float() else "cyc_pair_r")
     if part in ("engine", "forward"):
         hooks += convex_mj_hooks(m, part)
-    from nablaengine import ccd
     src = _apply(src, hooks)
     if part == "engine" and (any(ccd_pairs(m)) or cylinder.ccd_pairs(m) or ellipsoid.ccd_pairs(m)):
         from nablaengine.g1_engine import cylccd
@@ -713,7 +712,7 @@ def apply(src, m, part="engine", damped=False):
     if part == "forward":
         from nablaengine.g1_engine import exact_replay
         src = exact_replay.apply(src, m)
-    return ccd.apply_gjk_mj4(src)
+    return src
 
 
 def ccd_pairs(m):

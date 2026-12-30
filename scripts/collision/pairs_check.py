@@ -104,9 +104,7 @@ def cmd_engine(a):
     c = {k: np.asarray(v) for k, v in jax_ffi.contact_table(out[3]).items()}
     rows = [np.array([(c["dist"][w, k], *c["pos"][w, k], *c["normal"][w, k]) for k in range(c["valid"].shape[1])
                       if c["valid"][w, k]]).reshape(-1, 7) for w in range(a.n)]
-    import os
-    meta = dict(source="nablaengine", n=a.n, seed=a.seed, nativeccd=not a.no_nativeccd,
-                switches={k: os.environ[k] for k in ("DK_GJK_MJ4",) if os.environ.get(k)})
+    meta = dict(source="nablaengine", n=a.n, seed=a.seed, nativeccd=not a.no_nativeccd)
     np.savez(a.out, meta=np.array(json.dumps(meta)), **{a.pair: np.array(rows, dtype=object)}, allow_pickle=True)
     print(json.dumps(meta), sum(len(r) for r in rows), "contacts")
 
@@ -138,7 +136,7 @@ def cmd_compare(a):
         for name in f.files:
             if name == "meta" or name not in base.files:
                 continue
-            print(f"{name:14s} {lab.get('source')} {lab.get('mujoco', '')} {lab.get('switches', '')}: {stats(f[name], base[name])}")
+            print(f"{name:14s} {lab.get('source')} {lab.get('mujoco', '')}: {stats(f[name], base[name])}")
 
 
 def main():

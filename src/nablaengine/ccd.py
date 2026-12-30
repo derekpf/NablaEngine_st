@@ -2,46 +2,7 @@
 clipping), translated to CUDA for one thread per pair (mujoco_warp/_src/collision_gjk.py and collision_convex.py,
 Copyright 2025 The Newton Developers, Apache License 2.0; their order of operations, so that the contacts agree with
 MuJoCo Warp's up to float rounding). Used by the G1 engine for models with box-box pairs (g1_engine.model_hooks)."""
-import os
 import re
-
-
-def gjk_mj4():
-    """$DK_GJK_MJ4 at source generation (docs/configuration.md): 0 (default) MuJoCo Warp 3.17's GJK, 1 MuJoCo Warp
-    4.0's (collision_gjk.gjk): the termination tests read the search direction as tuned for discrete geoms (x_dir,
-    not x_k, whose own direction can be off by more than the gap in float32), and after the first iteration the
-    stall test does not compare with the initial guess's norm (no simplex point)."""
-    raw = os.environ.get("DK_GJK_MJ4", "") or "0"
-    if raw not in ("0", "1"):
-        raise ValueError(f"DK_GJK_MJ4={raw!r}: 0 or 1")
-    return raw == "1"
-
-
-GJK_MJ4_HOOKS = (
-    ("f3 dir_neg = x_k / xnorm;", "f3 dir_neg = x_k / xnorm, x_dir = x_k;  // (DK_GJK_MJ4)"),
-    ("if (dn > CV_MINVAL) dir_neg = dir_neg / dn;",
-     "if (dn > CV_MINVAL) { dir_neg = dir_neg / dn; x_dir = xnorm * dir_neg; }"),
-    ("if (nn > CV_MINVAL) dir_neg = cvsign(dt3(dir_neg, nrm)) * nrm / nn;",
-     "if (nn > CV_MINVAL) { dir_neg = cvsign(dt3(dir_neg, nrm)) * nrm / nn; x_dir = xnorm * dir_neg; }"),
-    ("if (dt3(x_k, x_k - simplex[n]) < epsilon) break;", "if (dt3(x_dir, x_dir - simplex[n]) < epsilon) break;"),
-    ("lower = dt3(x_k, simplex[n]);", "lower = dt3(x_dir, simplex[n]);"),
-    ("    xnorm_prev = xnorm;\n", "    xnorm_prev = xnorm;\n    if (it == 0) xnorm_prev = 0.f;  // (DK_GJK_MJ4: the guess is no simplex point)\n"),
-)
-
-
-def apply_gjk_mj4(src):
-    """src with MuJoCo Warp 4.0's GJK (GJK_MJ4_HOOKS in every copy) when $DK_GJK_MJ4 is 1; src itself otherwise (and
-    for a text without the GJK)."""
-    if not gjk_mj4():
-        return src
-    counts = [src.count(a) for a, _ in GJK_MJ4_HOOKS]
-    if not any(counts):
-        return src
-    if len(set(counts)) != 1:
-        raise RuntimeError(f"DK_GJK_MJ4: the GJK anchors occur {counts} times (expected equal counts)")
-    for a, b in GJK_MJ4_HOOKS:
-        src = src.replace(a, b)
-    return src
 
 
 def namespaced_device():
@@ -277,7 +238,10 @@ __device__ __forceinline__ void subdistance(int n, const f3* s, float* l) {
 
 __device__ __forceinline__ bool is_discrete(int t1, int t2) { return (t1 == 3 || t1 == 4) && (t2 == 3 || t2 == 4); }
 
-// GJK (MuJoCo Warp's gjk), cutoff 0 or the capsule / sphere radii
+// GJK (MuJoCo Warp's gjk with the termination of its version 4, which reads the direction searched in), cutoff 0 or the
+// capsule / sphere radii. Near the origin box and mesh pairs are searched along the simplex's normal instead of x_k: in
+// MuJoCo Warp within 0.1 mm, here also within 1e-3 of the simplex's reach, as the search along x_k can stall at a
+// distance that is only its rounding error, which loses the contact (1 in 60 on a box of 10 m)
 __device__ void cv_gjk(float tol, int iters, CGeom& g1, CGeom& g2, f3 x1_0, f3 x2_0, float cutoff, bool disc,
                        GJKResult& r) {
   f3 simplex[4], simplex1[4], simplex2[4];
@@ -290,8 +254,11 @@ __device__ void cv_gjk(float tol, int iters, CGeom& g1, CGeom& g2, f3 x1_0, f3 x
   float xnorm = sqrtf(dt3(x_k, x_k)), xnorm_prev = 0.f;
   for (int it = 0; it < iters; it++) {
     if (xnorm < min_norm || fabsf(xnorm_prev - xnorm) < CV_MINVAL) break;
-    f3 dir_neg = x_k / xnorm;  // (_gjk_support: direction tuning for discrete geoms)
-    if (disc && xnorm < 1e-4f) {
+    f3 dir_neg = x_k / xnorm, x_dir = x_k;  // (_gjk_support: direction tuning for discrete geoms)
+    float reach2 = 0.f;  // the simplex's: x_k is off by a rounding error in proportion to it
+    for (int i = 0; i < n; i++)
+      if (dt3(simplex[i], simplex[i]) > reach2) reach2 = dt3(simplex[i], simplex[i]);
+    if (disc && (xnorm < 1e-4f || xnorm * xnorm < 1e-6f * reach2)) {
       if (n == 2) {
         f3 edge = simplex[1] - simplex[0];
         float e2 = dt3(edge, edge);
@@ -299,20 +266,20 @@ __device__ void cv_gjk(float tol, int iters, CGeom& g1, CGeom& g2, f3 x1_0, f3 x
           float proj = dt3(dir_neg, edge) / e2;
           dir_neg = dir_neg - proj * edge;
           float dn = nm3(dir_neg);
-          if (dn > CV_MINVAL) dir_neg = dir_neg / dn;
+          if (dn > CV_MINVAL) { dir_neg = dir_neg / dn; x_dir = xnorm * dir_neg; }
         }
       } else if (n == 3) {
         f3 e1 = simplex[1] - simplex[0], e2 = simplex[2] - simplex[0], nrm = cr3(e1, e2);
         float nn = nm3(nrm);
-        if (nn > CV_MINVAL) dir_neg = cvsign(dt3(dir_neg, nrm)) * nrm / nn;
+        if (nn > CV_MINVAL) { dir_neg = cvsign(dt3(dir_neg, nrm)) * nrm / nn; x_dir = xnorm * dir_neg; }
       }
     }
     SupportPoint sp1 = cv_support(g1, -dir_neg), sp2 = cv_support(g2, dir_neg);
     simplex1[n] = sp1.point; g1.index = sp1.cached; si1[n] = sp1.vidx;
     simplex2[n] = sp2.point; g2.index = sp2.cached; si2[n] = sp2.vidx;
     simplex[n] = simplex1[n] - simplex2[n];
-    if (dt3(x_k, x_k - simplex[n]) < epsilon) break;
-    float lower = dt3(x_k, simplex[n]);
+    if (dt3(x_dir, x_dir - simplex[n]) < epsilon) break;
+    float lower = dt3(x_dir, simplex[n]);
     if (cutoff == 0.f) {
       if (lower > 0.f) { r.separated = true; r.dim = 0; r.dist = CV_FLOAT_MAX; r.index1 = g1.index; r.index2 = g2.index; return; }
     } else if (cutoff < CV_FLOAT_MAX) {
@@ -330,7 +297,7 @@ __device__ void cv_gjk(float tol, int iters, CGeom& g1, CGeom& g2, f3 x1_0, f3 x
     }
     if (n < 1) break;
     x_k = lin_combine(n, l, simplex);
-    xnorm_prev = xnorm;
+    xnorm_prev = it ? xnorm : 0.f;  // (the first guess is no point of a simplex)
     xnorm = sqrtf(dt3(x_k, x_k));
     if (n == 4) break;
   }
