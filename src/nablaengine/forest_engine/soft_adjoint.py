@@ -33,7 +33,7 @@ from nablaengine.forest_engine import adjoint, grad_clip, surrogate
 ROW_WORDS = 12  # a precontact contact's words: pair, impedance position, point, normal, first tangent, unused
 PARAMS = 9  # a world's parameters: the four softnesses (Softening's order), then the precontact solimp
 HEAD_WORDS = 4  # a record's words before them: the count, unused
-FACE_WORDS = 2  # a tape contact's words after them: its pair's final EPA face (forest_engine.precontact.core_faces)
+FACE_WORDS = 5  # a tape contact's words after them: its pair's final EPA face (forest_engine.precontact.core_faces)
 
 
 def table_words(maxcon, faces=0):
@@ -427,7 +427,7 @@ __device__ __forceinline__ void soft_face(const float* t, CyRec& rec) {
   rec.n = 0;
   for (int k = 0; k < 3; k++) {
     rec.v1[k] = f1 >> 10 * k & 1023u; rec.v2[k] = f2 >> 10 * k & 1023u; rec.fv[k] = k;
-    rec.c[k] = 0.f;  // (the origin: on the inner side of the face, as the polytope's centre)
+    rec.c[k] = t[2 + k];  // (which side of the face is inside: the origin of a pair that barely touches can be outside)
   }
 }
 #endif

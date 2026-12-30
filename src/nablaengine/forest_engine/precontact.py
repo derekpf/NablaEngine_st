@@ -470,6 +470,8 @@ _FACE = """    if (*core > -1 && is_discrete(g1.type, g2.type)) {
         f1 |= (unsigned)a << 10 * k; f2 |= (unsigned)b << 10 * k;
       }
       s_face[threadIdx.x][0] = fits ? f1 : 0u; s_face[threadIdx.x][1] = f2;
+      const real c[3] = {pt.center.x, pt.center.y, pt.center.z};
+      for (int k = 0; k < 3; k++) s_face[threadIdx.x][2 + k] = __float_as_uint(cy_val(c[k]));
     }
     if (s_face_only[threadIdx.x]) { *dist = 1.f; return false; }
 """
@@ -504,8 +506,8 @@ def core_faces(src, faces):
     rounding the shapes keeps the closest points' normal, but EPA would not converge on shapes that a large width makes
     almost spheres. A touching pair without a face that way (deep spheres and capsules, depths below 10 um) takes a
     margin of at most PRE_ROUND. faces: each lane leaves its last box or mesh pair's face in s_face (word 0 0: none),
-    the features of its three vertex pairs, 10 bits each, geom 1's with bit 30, then geom 2's; with s_face_only it finds
-    no contacts."""
+    the features of its three vertex pairs, 10 bits each, geom 1's with bit 30, then geom 2's, then the polytope's
+    centre; with s_face_only it finds no contacts."""
     n = src.count(" int cy_epa_phase(")
     if not n:
         return src
@@ -518,7 +520,8 @@ def core_faces(src, faces):
         src = src.replace(a, b)
     width = "#define PRE_LANE_WIDTH "
     return src.replace(width, "#define PRE_ROUND 1e-3f    // (core_faces: metres)\n#define PRE_DEPTH2 1e-10f  // (its square)\n"
-                              + "__shared__ unsigned s_face[32][2];\n__shared__ bool s_face_only[32];\n" * bool(faces)
+                              + (f"__shared__ unsigned s_face[32][{soft_adjoint.FACE_WORDS}];\n"
+                                 "__shared__ bool s_face_only[32];\n") * bool(faces)
                               + width, 1)
 
 

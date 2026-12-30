@@ -214,7 +214,7 @@ def engine_text(m, foot_pairs, com_body, max_contacts=None, max_rows=None, terra
     object_size's bound model with that field), params, ter ((TerrainConfig, robot terrain geoms) or None), consts
     (packed constants), load (the constant loader, asynchronous on stream st), engine (adjoint.cuda_source's text,
     include and k_adjoint removed), mc (the contact capacity), mr (the row capacity or None). terrain: a TerrainConfig;
-    params: per-world physics parameters (nablaengine.params). Not both (ValueError)."""
+    params: per-world physics parameters (nablaengine.params)."""
     import re
     from nablaengine.forest_engine import adjoint, host, object_size, world_params
     from nablaengine import engines, jax_ffi
@@ -222,7 +222,6 @@ def engine_text(m, foot_pairs, com_body, max_contacts=None, max_rows=None, terra
     if not engines.is_forest(m):
         raise ValueError(f"{who}: the forest engine's models only (nablaengine.engines)")
     params = as_params(params)
-    check_terrain_params(terrain, params, who)
     if params:
         world_params.check(m, params, foot_pairs, com_body)
         if "sole_thickness" in params.fields or params.invweight0 != "model":
@@ -271,6 +270,7 @@ def library_sources(m, foot_pairs, com_body, slots, max_contacts=None, max_rows=
     as the engine library's; object_size also in the queries' geom, forest_engine.object_size.queries). Not both
     (ValueError)."""
     from nablaengine.forest_engine import dist_device, object_size
+    check_terrain_params(terrain, params)
     e = engine_text(m, foot_pairs, com_body, max_contacts, max_rows, terrain, params)
     m, params, ter = e["m"], e["params"], e["ter"]
     engine, geoms = dist_device.apply(e["engine"], m, slots, **({"terrain": True} if ter else {}))

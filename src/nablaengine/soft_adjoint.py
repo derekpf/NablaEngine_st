@@ -259,7 +259,7 @@ def library_sources(m, *, com_body=None, params=None, terrain=None, max_contacts
     else:
         units[adj] = soft_adjoint.apply(base[adj], 0)
     if saltation:
-        salt.check(m)
+        salt.check(m, terrain)
         e = dist_query.engine_text(m, [], com_body, terrain=terrain, who="nablaengine.soft_adjoint", **kw)
         if not precontact and terrain is None and m.npair and pre.has_faces(m):
             faces = int(re.search(r"#define MAXCON (\d+)", e["engine"]).group(1))

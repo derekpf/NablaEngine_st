@@ -96,6 +96,14 @@ __device__ __forceinline__ SaltBodyMask salt_warp_or(SaltBodyMask m) {
 #endif
 // an event's code: 1 switches off in the substep (else: on just before it) | 2 a limit (else: a contact) | index << 2
 struct SaltReplay { int br; float d, p[3], fr[9], nu; @MEMBERS@ };
+// the slot of a record's contact c, e its word; in a terrain build the contact's element is above it, as add_contact's
+__device__ __forceinline__ int salt_slot(const float* rec, int c, unsigned e) {
+#ifdef OFF_TELEM
+  return (int)(e >> 16 | ((__float_as_uint(rec[OFF_TELEM + (c >> 1)]) >> 16 * (c & 1)) & 0xFFFFu) << 8);
+#else
+  return (int)(e >> 16);
+#endif
+}
 #if SALT_PRE_TABLE_WORDS && !SALT_PRE_WRITE
 __device__ __forceinline__ void salt_face(const float* t, CyRec& rec) {
   const unsigned f1 = __float_as_uint(t[0]), f2 = __float_as_uint(t[1]);
@@ -104,7 +112,7 @@ __device__ __forceinline__ void salt_face(const float* t, CyRec& rec) {
   rec.n = 0;
   for (int k = 0; k < 3; k++) {
     rec.v1[k] = f1 >> 10 * k & 1023u; rec.v2[k] = f2 >> 10 * k & 1023u; rec.fv[k] = k;
-    rec.c[k] = 0.f;
+    rec.c[k] = t[2 + k];
   }
 }
 #endif
@@ -249,7 +257,7 @@ __global__ void __launch_bounds__(32) k_salt_ccd(const float* tape, const float*
       SaltReplay o;
       o.rec.kind = -1;
 #if SALT_PRE_TABLE_WORDS && !SALT_PRE_WRITE
-      if (pre) salt_face(pre + (size_t)r * SALT_PRE_TABLE_WORDS + SALT_PRE_FACES + 2 * c0, o.rec);
+      if (pre) salt_face(pre + (size_t)r * SALT_PRE_TABLE_WORDS + SALT_PRE_FACES + SALT_FACE_STRIDE * c0, o.rec);
 #endif
       float* const geo_base = contacts + (size_t)r * (SALT_CON * MAXCON);
       unsigned f1 = 0u, f2 = 0u;
@@ -258,7 +266,7 @@ __global__ void __launch_bounds__(32) k_salt_ccd(const float* tape, const float*
       for (int c = c0; c < ncon; c++) {
         const unsigned e = __float_as_uint(rec[OFF_CON + c]);
         if ((e & 0xFFFFu) != (unsigned)pair) break;
-        const int slot = (int)(e >> 16);
+        const int slot = salt_slot(rec, c, e);
         o.br = -1;
         o.d = 0.f;
         for (int k = 0; k < 3; k++) { o.p[k] = 0.f; o.fr[k] = 0.f; }
@@ -280,8 +288,9 @@ __global__ void __launch_bounds__(32) k_salt_ccd(const float* tape, const float*
             if (fits) { f1 = a1; f2 = a2; }
             packed = true;
           }
-          pre_rec[SALT_PRE_FACES + 2 * c] = __uint_as_float(f1);
-          pre_rec[SALT_PRE_FACES + 2 * c + 1] = __uint_as_float(f2);
+          float* const fw = pre_rec + SALT_PRE_FACES + SALT_FACE_STRIDE * c;
+          fw[0] = __uint_as_float(f1); fw[1] = __uint_as_float(f2);
+          for (int k = 0; k < 3; k++) fw[2 + k] = o.rec.c[k];
         }
 #endif
       }
@@ -476,7 +485,7 @@ __global__ void __launch_bounds__(32) k_salt_find(int nw, int nsub, const float*
   if (ncon) {
     const int c = lane;
     const unsigned e = c < ncon ? __float_as_uint(rec[OFF_CON + c]) : TAPE_CON_NONE;
-    const int pair = e & 0xFFFFu, slot = e >> 16;
+    const int pair = e & 0xFFFFu, slot = c < ncon ? salt_slot(rec, c, e) : 0;
     bool on = false, off = false;
     float t0 = 0.f, t1 = 0.f, r0 = 0.f, r1 = 0.f, curv = 0.f, acc = 0.f;
     int bodies = 0;
@@ -506,7 +515,7 @@ __global__ void __launch_bounds__(32) k_salt_find(int nw, int nsub, const float*
   for (int c0 = 0; c0 < ncon; c0 += 32) {
     const int c = c0 + lane;
     const unsigned e = c < ncon ? __float_as_uint(rec[OFF_CON + c]) : TAPE_CON_NONE;
-    const int pair = e & 0xFFFFu, slot = e >> 16;
+    const int pair = e & 0xFFFFu, slot = c < ncon ? salt_slot(rec, c, e) : 0;
     bool on = false, off = false;
     float t0 = 0.f, t1 = 0.f, r0 = 0.f, r1 = 0.f, curv = 0.f, acc = 0.f;
     int bodies = 0;
@@ -670,7 +679,7 @@ __device__ __forceinline__ void salt_solve(SaltSolve& o, int r, int e, int nsub,
 #ifdef PMARGIN
     g[0] = RADD(g[0], PMARGIN((int)(xv & 0xFFFFu)));  // (add_contact subtracts it)
 #endif
-    add_contact(s, (int)(xv & 0xFFFFu), (int)(xv >> 16), g[0], g + 1, g + 4);
+    add_contact(s, (int)(xv & 0xFFFFu), salt_slot(rec, c, xv), g[0], g + 1, g + 4);
   }
   __syncwarp();
   substep_pre<2>(s, ctrl + (size_t)w * NU, lane, nullptr);  // (it sorts the contacts: the tape's order)
@@ -1948,7 +1957,7 @@ def unit(engine, load, nv, equalities=False, pre_faces=None):
     pre_faces: optional (table_words, faces_offset, write) for sharing EPA faces with k_precontact / k_adjoint."""
     one = soft_adjoint._function(engine, "float adj_contact_one(Adj& s, int c, int pair")
     _, replay, members = soft_adjoint._share_replay(one, 0)
-    replay = replay.replace("s.pre", "nullptr")
+    replay = replay.replace("s.pre", "nullptr").replace("s.taux[c]", "__float_as_uint(rec[OFF_TAUX + c])")
     has_rec = "&o.rec" in replay
     pre_tw, pre_off, pre_write = pre_faces if (pre_faces and has_rec) else (0, 0, False)
     replay_ccd = replay
@@ -1959,7 +1968,7 @@ def unit(engine, load, nv, equalities=False, pre_faces=None):
         replay = soft_adjoint._rep(
             replay,
             "    o.rec.kind = -1;\n",
-            "    o.rec.kind = -1;\n    if (pre) salt_face(pre + (size_t)r * SALT_PRE_TABLE_WORDS + SALT_PRE_FACES + 2 * c, o.rec);\n",
+            "    o.rec.kind = -1;\n    if (pre) salt_face(pre + (size_t)r * SALT_PRE_TABLE_WORDS + SALT_PRE_FACES + SALT_FACE_STRIDE * c, o.rec);\n",
         )
     elif pre_tw and pre_write:
         face_write = (
@@ -1975,8 +1984,9 @@ def unit(engine, load, nv, equalities=False, pre_faces=None):
             "    }\n"
             "    if (fits) { f1 = a1; f2 = a2; }\n"
             "  }\n"
-            "  pre_rec[SALT_PRE_FACES + 2 * c] = __uint_as_float(f1);\n"
-            "  pre_rec[SALT_PRE_FACES + 2 * c + 1] = __uint_as_float(f2);\n"
+            "  float* const fw = pre_rec + SALT_PRE_FACES + SALT_FACE_STRIDE * c;\n"
+            "  fw[0] = __uint_as_float(f1); fw[1] = __uint_as_float(f2);\n"
+            "  for (int k = 0; k < 3; k++) fw[2 + k] = o.rec.c[k];\n"
             "}\n")
     replay_full = re.sub("^", "  ", replay + ("\n" + face_write if face_write else ""), flags=re.M)
     replay_ccd_full = re.sub("^", "  ", replay_ccd, flags=re.M)
@@ -1987,7 +1997,7 @@ def unit(engine, load, nv, equalities=False, pre_faces=None):
     defines = (_defines(nv)
                + f"#define SALT_SMALL {0 if equalities else SMALL_ROWS}\n"
                + f"#define SALT_CCD {int(bool(has_rec))}\n"
-               + f"#define SALT_PRE_TABLE_WORDS {pre_tw}\n"
+               + f"#define SALT_PRE_TABLE_WORDS {pre_tw}\n#define SALT_FACE_STRIDE {soft_adjoint.FACE_WORDS}\n"
                + f"#define SALT_PRE_FACES {pre_off}\n"
                + f"#define SALT_PRE_WRITE {int(bool(pre_write))}\n")
     kernels = (KERNELS.replace("@SMALL@", small).replace("@DOF_IMPEDANCE@", "    " + " ".join(impedance))
@@ -1998,7 +2008,9 @@ def unit(engine, load, nv, equalities=False, pre_faces=None):
     return UNIT.replace("@LOAD_CONSTS@", load).replace("@ENGINE@", engine + kernels)
 
 
-def check(m):
-    """ValueError for a model whose rows this module does not take."""
+def check(m, terrain=None):
+    """ValueError for a model or terrain build (its TerrainConfig) whose rows this module does not take."""
+    if terrain is not None and (terrain.objects or terrain.terrain_material):
+        raise ValueError("saltation: not with a terrain's object slots or materials")
     if m.nv > 64 or m.nbody > 64:
         raise ValueError(f"saltation: at most 64 dofs and bodies (nv {m.nv}, nbody {m.nbody})")

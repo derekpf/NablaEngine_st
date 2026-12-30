@@ -4,7 +4,7 @@
 #
 # --engine forest: the mjlab G1 through the forest engine ($DK_ENGINE=forest for every check: nablaengine.engines; the
 # tree engine's default COM-offset body) against the same MuJoCo Warp / truth gates: env, the control-step checks
-# (engine_step_check.py --engine forest, without --tape), the gradients, the contacts found on large
+# (engine_step_check.py --engine forest, without --tape), the gradients, the timing terms, the contacts found on large
 # boxes, the robots (forest builds of the G1-class robots), capability. The tree engine's binaries and terrain builds
 # (ffi_bitwise / ffi, kinematics, terrain_*) are left out. Default: the forest engine ($DK_ENGINE unset, auto or
 # forest; --engine tree or DK_ENGINE=tree: the tree engine).
@@ -16,6 +16,8 @@
 #                    outputs' digests (scripts/engine_step_check.py --select truth --gate)
 #   gradient_G0      the G0 group of mf_s0: the JAX interface's VJPs against the finite-difference truth
 #                    (scripts/gradient_check.py --groups G0)
+#   saltation        --engine forest: the timing terms of contacts and limits that switch, against differences of the
+#                    forward, and their shortcuts (scripts/forest/saltation_check.py)
 #   contacts_found   --engine forest: every contact of a box and a mesh with tables up to 40 m long
 #                    (scripts/collision/found_check.py)
 #   ffi_bitwise      the JAX interface bitwise against the check binaries for the interface default (clamp_kv 0,
@@ -32,7 +34,8 @@
 # reference (scripts/terrain_check.py check --gate: the box regions; fixtures/mjlab/mjw317_terrain_feet.npz) and the native
 # heightfield contacts' replay bitwise against the forward (terrain_check.py replay, also from a -fmad=false build); the nineteen
 # robots of fixtures/robots against their MuJoCo Warp references and, on 64 states each, float64 MuJoCo C
-# (scripts/robots/regress.py --grad 64; one library build per robot); capability.
+# (scripts/robots/regress.py --grad 64; one library build per robot); capability. --engine forest: saltation with
+# Euler and with implicitfast.
 #
 # Each check prints one line, PASS or FAIL, with its log (and JSON) in OUTDIR; the exit status is 1 when any check
 # failed, else 0. The pass criteria are the scripts' own (their GATES / THRESHOLDS, documented in each script).
@@ -72,6 +75,7 @@ if [ "$ENGINE" = forest ]; then
       --check 256 --select truth --reps 0 --gate --out "$O/step_mf_s0.json"
     check gradient_G0 "$PY" scripts/gradient_check.py --engine forest --corpora mf_s0 --groups G0 \
       --out "$O/gradient_G0.json"
+    check saltation "$PY" scripts/forest/saltation_check.py
     check contacts_found "$PY" scripts/collision/found_check.py
     check robots_apollo "$PY" scripts/robots/regress.py --robots apollo --grad 64 --python "$PY" \
       --out "$O/robots_apollo.json"
@@ -85,6 +89,9 @@ if [ "$ENGINE" = forest ]; then
         --reps 0 --gate --out "$O/contacts_$c.json"
     done
     check gradient "$PY" scripts/gradient_check.py --engine forest --corpora mf_s0,mf_s1 --out "$O/gradient.json"
+    for i in Euler implicitfast; do
+      check "saltation_$i" "$PY" scripts/forest/saltation_check.py --integrator "$i"
+    done
     check contacts_found "$PY" scripts/collision/found_check.py
     check robots "$PY" scripts/robots/regress.py --grad 64 --python "$PY" --out "$O/robots.json"
   fi

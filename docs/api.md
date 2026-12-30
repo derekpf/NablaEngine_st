@@ -209,15 +209,15 @@ rows. Sticking and slipping, a force that reaches 0 in a closed contact and fric
 is continuous there and the gradient exact. The terms cost one pass over the tape and, for each gap that crossed 0, two
 small systems of the rows that it changes, from the tape's factor: more on hands, whose contacts chatter, than on legged
 robots.
-`forest_engine/saltation.py` has the derivation, `scripts/forest/saltation_check.py` checks each kind of switch against
-the forward.
+`forest_engine/saltation.py` has the derivation, `scripts/forest/saltation_check.py` (a part of `scripts/verify.sh`)
+checks each kind of switch against the forward.
 
 `max_geom_pairs` and `max_contact_points` cull the contacts that take precontact rows as MJX does; these contacts' points
 and frames are always constant. Limits: pyramidal cones; up to 64 dofs and bodies; not with foot pairs, actuator models,
 noslip, muscles and other general actuators, tendon limits and friction loss, or the per-world parameters
-`dof_frictionloss`, `frictionloss_*`, `object_size` and `invweight0="per_world"`; no precontact rows on a terrain
-build. The clip runs the substeps one launch at a time, as its median needs every world's. Check:
-`scripts/forest/soft_adjoint_check.py`.
+`dof_frictionloss`, `frictionloss_*`, `object_size` and `invweight0="per_world"`; on a terrain build no precontact rows,
+and no timing terms with object slots or `terrain_material`. The clip runs the substeps one launch at a time, as its
+median needs every world's. Check: `scripts/forest/soft_adjoint_check.py`.
 
 ## Kinematics outputs
 
